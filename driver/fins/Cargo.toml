@@ -31,8 +31,8 @@ byteorder = "1"
 # Errors
 thiserror = "2.0"
 
-# Chrono for timestamps (used by the driver)
-chrono = { version = "0.4", features = ["serde"] }
+# UTC timestamps and RFC3339 parsing for DateTime values
+time = { version = "0.3", features = ["parsing"] }
 
 # (De)serialization for configuration helpers, tests, debug
 serde = { version = "1.0", features = ["derive"] }

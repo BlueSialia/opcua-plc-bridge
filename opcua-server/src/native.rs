@@ -9,6 +9,7 @@ use open62541::{DataSource, DataSourceReadContext, DataSourceResult, DataSourceW
 use open62541::{ObjectNode, VariableNode};
 
 use std::sync::mpsc::{self, Receiver, Sender};
+use time::OffsetDateTime;
 
 use tracing::{debug, error, info};
 
@@ -120,8 +121,8 @@ impl TagDataSource {
                 Some(ua::Variant::scalar(ua_str))
             }
             DateTime(dt) => {
-                let nanos = dt.timestamp_nanos_opt()?;
-                let ua_dt = ua::DateTime::try_from_unix_timestamp_nanos(i128::from(nanos)).ok()?;
+                let ua_dt =
+                    ua::DateTime::try_from_unix_timestamp_nanos(dt.unix_timestamp_nanos()).ok()?;
                 Some(ua::Variant::scalar(ua_dt))
             }
             ByteString(b) => {
@@ -131,9 +132,8 @@ impl TagDataSource {
         }
     }
 
-    fn chrono_to_ua_dt(dt: &chrono::DateTime<chrono::Utc>) -> ua::DateTime {
-        let nanos = dt.timestamp_nanos_opt().unwrap_or(0);
-        ua::DateTime::try_from_unix_timestamp_nanos(i128::from(nanos))
+    fn offset_to_ua_dt(dt: &OffsetDateTime) -> ua::DateTime {
+        ua::DateTime::try_from_unix_timestamp_nanos(dt.unix_timestamp_nanos())
             .unwrap_or_else(|_| ua::DateTime::try_from_unix_timestamp_nanos(0).unwrap())
     }
 
@@ -187,9 +187,11 @@ impl TagDataSource {
             DateTime => var
                 .to_scalar::<ua::DateTime>()
                 .map(|dt| {
-                    let nanos = dt.as_unix_timestamp_nanos() as i64;
-                    let chrono_dt = chrono::DateTime::from_timestamp_nanos(nanos);
-                    TagValue::DateTime(chrono_dt)
+                    let nanos = dt.as_unix_timestamp_nanos();
+                    TagValue::DateTime(
+                        OffsetDateTime::from_unix_timestamp_nanos(nanos)
+                            .unwrap_or(OffsetDateTime::UNIX_EPOCH),
+                    )
                 })
                 .ok_or_else(|| "Expected DateTime".into()),
             ByteString => var
@@ -215,8 +217,8 @@ impl DataSource for TagDataSource {
                         tagquality_to_ua_status(&tag.quality)
                     };
 
-                    let source_ts = Self::chrono_to_ua_dt(&tag.source_timestamp);
-                    let server_ts = Self::chrono_to_ua_dt(&tag.server_timestamp);
+                    let source_ts = Self::offset_to_ua_dt(&tag.source_timestamp);
+                    let server_ts = Self::offset_to_ua_dt(&tag.server_timestamp);
 
                     let dv = ua::DataValue::new(variant)
                         .with_status(&status)

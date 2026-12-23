@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Duration as ChronoDuration;
+use ::time::Duration as TimeDuration;
 use core_model::{TagQuality, TagRegistry};
 use driver_common::ProtocolDriver;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -234,7 +234,7 @@ impl RuntimeDriver {
                 Ok(t) => t,
                 Err(_) => continue,
             };
-            let timeout = ChronoDuration::milliseconds(timeout_ms as i64);
+            let timeout = TimeDuration::milliseconds(timeout_ms as i64);
             if tag.is_stale(timeout) {
                 // Only log and update if the tag isn't already marked Stale
                 if tag.quality != TagQuality::Stale {

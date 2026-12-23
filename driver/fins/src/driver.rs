@@ -1,16 +1,17 @@
 //! FINS/TCP driver: connects to an Omron PLC, performs grouped read cycles, handles writes,
 //! updates the TagRegistry and emits health events.
 
+use ::time::format_description::well_known::Rfc3339;
+use ::time::{OffsetDateTime, UtcOffset};
 use byteorder::{BigEndian, ReadBytesExt, WriteBytesExt};
 use bytes::{BufMut, BytesMut};
-use chrono::Utc;
 use core_model::tag_value::TagQuality;
 use core_model::{TagDataType, TagRegistry, TagValue, WordOrder};
 use serde_json::Value;
 use std::io::Cursor;
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -215,7 +216,7 @@ impl FinsDriver {
         data_bytes: &[u8],
         size: usize,
         type_name: &str,
-        source_ts: chrono::DateTime<Utc>,
+        source_ts: OffsetDateTime,
         read: impl FnOnce(&mut Cursor<&[u8]>) -> Result<T, std::io::Error>,
         into_value: impl FnOnce(T) -> TagValue,
     ) -> Result<(), DriverError> {
@@ -255,7 +256,7 @@ impl FinsDriver {
             )));
         }
 
-        let source_ts = chrono::Utc::now();
+        let source_ts = OffsetDateTime::now_utc();
         use core_model::TagDataType::*;
         match mapping.data_type {
             Bool => {
@@ -348,8 +349,8 @@ impl FinsDriver {
                 if data_bytes.len() >= 8 {
                     let mut rdr = Cursor::new(&data_bytes[0..8]);
                     let ms = ReadBytesExt::read_u64::<BigEndian>(&mut rdr).unwrap_or(0);
-                    let st = SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
-                    let dt = chrono::DateTime::<Utc>::from(st);
+                    let dt = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+                        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
                     let _ = self.registry.update_tag_value(
                         mapping.tag_id.as_ref(),
                         TagValue::DateTime(dt),
@@ -357,8 +358,8 @@ impl FinsDriver {
                         source_ts,
                     );
                 } else if let Ok(st) = std::str::from_utf8(&data_bytes) {
-                    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(st) {
-                        let dt = parsed.with_timezone(&Utc);
+                    if let Ok(parsed) = OffsetDateTime::parse(st, &Rfc3339) {
+                        let dt = parsed.to_offset(UtcOffset::UTC);
                         let _ = self.registry.update_tag_value(
                             mapping.tag_id.as_ref(),
                             TagValue::DateTime(dt),
@@ -440,7 +441,10 @@ impl FinsDriver {
             TagValue::Double(d) => Ok(Self::u64_to_words(d.to_bits())),
             TagValue::UInt64(x) => Ok(Self::u64_to_words(*x)),
             TagValue::Int64(x) => Ok(Self::u64_to_words(*x as u64)),
-            TagValue::DateTime(dt) => Ok(Self::u64_to_words(dt.timestamp_millis() as u64)),
+            TagValue::DateTime(dt) => {
+                let ms = dt.unix_timestamp() * 1000 + i64::from(dt.millisecond());
+                Ok(Self::u64_to_words(ms as u64))
+            }
             TagValue::ByteString(b) => Ok(Self::bytes_to_words(b.clone())),
             TagValue::String(s) => Ok(Self::bytes_to_words(s.as_bytes().to_vec())),
         }
@@ -705,7 +709,7 @@ impl FinsDriver {
                                     }
                                     continue;
                                 }
-                                let source_ts = chrono::Utc::now();
+                                let source_ts = OffsetDateTime::now_utc();
                                 let _ = self.registry.update_tag_value(
                                     mapping.tag_id.as_ref(),
                                     req.value,

@@ -32,8 +32,8 @@ serde_yaml = "0.9"
 serde_json = "1.0"
 toml = "1"
 
-# Timestamps and durations for staleness checks
-chrono = { version = "0.4", features = ["serde"] }
+# Durations for staleness checks
+time = "0.3"
 
 # Logging and observability
 tracing = "0.1"

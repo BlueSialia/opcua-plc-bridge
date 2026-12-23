@@ -1,8 +1,9 @@
 //! Modbus/TCP driver: connects to a Modbus server, performs read cycles, handles writes,
 //! updates the TagRegistry and emits health events.
 
+use ::time::format_description::well_known::Rfc3339;
+use ::time::{OffsetDateTime, UtcOffset};
 use byteorder::{BigEndian, ReadBytesExt};
-use chrono::Utc;
 use core_model::{TagDataType, TagQuality, TagRegistry, TagValue, WordOrder};
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -233,16 +234,16 @@ impl ModbusDriver {
                 if bytes.len() >= 8 {
                     let mut rdr = Cursor::new(&bytes[0..8]);
                     let ms = ReadBytesExt::read_i64::<BigEndian>(&mut rdr).unwrap_or(0);
-                    let dt: chrono::DateTime<Utc> = chrono::DateTime::from_timestamp_millis(ms)
-                        .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+                    let dt = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+                        .unwrap_or(OffsetDateTime::UNIX_EPOCH);
                     Ok(TagValue::DateTime(dt))
                 } else {
                     let s = std::str::from_utf8(bytes).map_err(|_| {
                         DriverError::other("Not enough data for DateTime and not valid UTF-8")
                     })?;
-                    let parsed = chrono::DateTime::parse_from_rfc3339(s)
+                    let parsed = OffsetDateTime::parse(s, &Rfc3339)
                         .map_err(|_| DriverError::other("Invalid DateTime format"))?;
-                    Ok(TagValue::DateTime(parsed.with_timezone(&Utc)))
+                    Ok(TagValue::DateTime(parsed.to_offset(UtcOffset::UTC)))
                 }
             }
             TagDataType::ByteString => Ok(TagValue::ByteString(bytes.to_vec())),
@@ -390,7 +391,7 @@ impl ModbusDriver {
                                 match write_res {
                                     Ok(Ok(Ok(()))) => {
                                         // On success: update registry with the requested value (authoritative path)
-                                        let source_ts = chrono::Utc::now();
+                                        let source_ts = OffsetDateTime::now_utc();
                                         let _ = self.registry.update_tag_value(
                                             mapping.tag_id.as_ref(),
                                             req.value.clone(),
@@ -726,7 +727,7 @@ impl ModbusDriver {
                                             mapping.bit_offset,
                                         ) {
                                             Ok(tv) => {
-                                                let source_ts = chrono::Utc::now();
+                                                let source_ts = OffsetDateTime::now_utc();
                                                 let _ = self.registry.update_tag_value(
                                                     mapping.tag_id.as_ref(),
                                                     tv,
@@ -852,7 +853,7 @@ pub fn tagvalue_to_registers(value: &TagValue) -> Result<Vec<u16>, DriverError> 
         }
         TagValue::DateTime(dt) => {
             // Convert to milliseconds since UNIX epoch and store as four words (big-endian)
-            let ms = dt.timestamp_millis() as u64;
+            let ms = (dt.unix_timestamp() * 1000 + i64::from(dt.millisecond())) as u64;
             Ok(vec![
                 ((ms >> 48) & 0xFFFF) as u16,
                 ((ms >> 32) & 0xFFFF) as u16,

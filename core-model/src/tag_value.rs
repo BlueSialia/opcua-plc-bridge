@@ -1,8 +1,9 @@
 //! Runtime tag value types, data type descriptors, byte ordering, and quality states.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 /// Runtime value of a tag.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -28,7 +29,7 @@ pub enum TagValue {
     /// UTF-8 string.
     String(String),
     /// UTC date and time.
-    DateTime(DateTime<Utc>),
+    DateTime(#[serde(with = "time::serde::rfc3339")] OffsetDateTime),
     /// Raw byte sequence.
     ByteString(Vec<u8>),
 }
@@ -46,7 +47,10 @@ impl fmt::Display for TagValue {
             TagValue::Float(v) => write!(f, "{}", v),
             TagValue::Double(v) => write!(f, "{}", v),
             TagValue::String(v) => write!(f, "{}", v),
-            TagValue::DateTime(dt) => write!(f, "{}", dt.to_rfc3339()),
+            TagValue::DateTime(dt) => match dt.format(&Rfc3339) {
+                Ok(s) => write!(f, "{}", s),
+                Err(_) => write!(f, "{}", dt),
+            },
             TagValue::ByteString(b) => write!(f, "{:02x?}", b),
         }
     }
@@ -202,7 +206,6 @@ pub enum TagQuality {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
 
     /// #feature UA-TYPES
     #[test]
@@ -222,13 +225,23 @@ mod tests {
             TagValue::String("x".into()).data_type(),
             TagDataType::String
         );
-        // Construct epoch DateTime (seconds=0, nanos=0) without deprecated APIs.
-        let now = Utc.timestamp_opt(0, 0).single().unwrap();
+        // Construct epoch DateTime (seconds=0, nanos=0).
+        let now = OffsetDateTime::UNIX_EPOCH;
         assert_eq!(TagValue::DateTime(now).data_type(), TagDataType::DateTime);
         assert_eq!(
             TagValue::ByteString(vec![1, 2, 3]).data_type(),
             TagDataType::ByteString
         );
+    }
+
+    /// #feature UA-TYPES
+    #[test]
+    fn datetime_serializes_as_rfc3339() {
+        let value = TagValue::DateTime(OffsetDateTime::UNIX_EPOCH);
+        let json = serde_json::to_string(&value).expect("serialize DateTime tag value");
+        assert_eq!(json, r#"{"DateTime":"1970-01-01T00:00:00Z"}"#);
+        let parsed: TagValue = serde_json::from_str(&json).expect("deserialize DateTime tag value");
+        assert_eq!(parsed, value);
     }
 
     /// #feature UA-TYPES

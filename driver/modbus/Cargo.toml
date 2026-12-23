@@ -27,8 +27,8 @@ tokio-modbus = { version = "0.17", features = ["server", "tcp-server"] }
 
 # Utilities & ergonomics
 serde = { version = "1.0", features = ["derive"] }
-# Chrono for timestamps (used by drivers)
-chrono = { version = "0.4", features = ["serde"] }
+# UTC timestamps and RFC3339 parsing for DateTime values
+time = { version = "0.3", features = ["parsing"] }
 serde_json = "1.0"
 thiserror = "2.0"
 tracing = "0.1"

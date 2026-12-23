@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 use crate::error::CoreError;
 use crate::tag::Tag;
@@ -37,7 +37,7 @@ impl TagRegistry {
                 TagDataType::UInt64 => TagValue::UInt64(0),
                 TagDataType::Float => TagValue::Float(0.0),
                 TagDataType::Double => TagValue::Double(0.0),
-                TagDataType::DateTime => TagValue::DateTime(Utc::now()),
+                TagDataType::DateTime => TagValue::DateTime(OffsetDateTime::now_utc()),
                 TagDataType::ByteString => TagValue::ByteString(Vec::new()),
                 TagDataType::String => TagValue::String(String::new()),
             };
@@ -77,7 +77,7 @@ impl TagRegistry {
         id: &str,
         value: TagValue,
         quality: impl Into<TagQuality>,
-        source_timestamp: DateTime<Utc>,
+        source_timestamp: OffsetDateTime,
     ) -> Result<Tag, CoreError> {
         let def = self.definitions.get(id)?;
         // Convert into a concrete TagQuality before forwarding to the TagStore.
@@ -109,7 +109,6 @@ impl TagRegistry {
 mod tests {
     use super::*;
     use crate::tag_value::TagDataType;
-    use chrono::Utc;
 
     /// #feature UA-READ, UA-WRITE
     #[test]
@@ -137,7 +136,7 @@ mod tests {
                 "ns=1;s=a",
                 TagValue::UInt16(123),
                 TagQuality::Good,
-                Utc::now(),
+                OffsetDateTime::now_utc(),
             )
             .expect("update ok");
         assert_eq!(*updated.value, TagValue::UInt16(123));

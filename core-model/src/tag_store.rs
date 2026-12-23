@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, RwLock};
 
 use arc_swap::ArcSwap;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use tracing::{debug, instrument, warn};
 
 use crate::error::CoreError;
@@ -185,7 +185,7 @@ impl TagStore {
         id: &str,
         value: TagValue,
         quality: TagQuality,
-        source_ts: DateTime<Utc>,
+        source_ts: OffsetDateTime,
         expected: TagDataType,
     ) -> Result<Tag, CoreError> {
         if !value.matches(&expected) {
@@ -312,7 +312,7 @@ mod tests {
                 "x",
                 TagValue::Float(std::f32::consts::PI),
                 TagQuality::Good,
-                Utc::now(),
+                OffsetDateTime::now_utc(),
                 TagDataType::Float,
             )
             .expect("update ok");
