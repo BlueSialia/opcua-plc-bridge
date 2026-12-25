@@ -69,22 +69,18 @@ accepting the need for managing write confirmation via oneshot reply channels.
 ### Write Confirmation Modes
 
 In the context of acknowledging OPC UA client writes back through protocol drivers,
-facing the tradeoff between low-latency responses and end-to-end reliability,
-we decided to support two write acknowledgement modes — `QueuedAck` (accept as soon as the request
-is enqueued to the driver) and `ConfirmedAck` (wait for the driver to confirm the write reached the PLC),
-to achieve deployment flexibility: `ConfirmedAck` for production safety and `QueuedAck` for
-scenarios where write latency is more critical than confirmation,
-accepting the need for oneshot reply channels and configurable timeouts in the `ConfirmedAck` path.
+facing the synchronous open62541 callback and the need to keep unrelated clients responsive,
+we decided to acknowledge both modes after bounded admission and to make `ConfirmedAck` await PLC confirmation only asynchronously for diagnostics, with one end-to-end deadline and pre-transmission cancellation,
+to achieve bounded memory use, responsive OPC UA service, and protection against late execution of abandoned writes,
+accepting that OPC UA Write responses no longer report PLC confirmation or post-admission driver errors and that a post-transmission timeout has an indeterminate outcome.
 
 ### Sync-to-Async Write Bridge via Dedicated Thread
 
 In the context of integrating with the `open62541` C library,
 facing its synchronous `DataSource::write` callback that cannot directly await async Rust futures,
-we decided to spawn a dedicated `std::thread` ("opcua-write-bridge") that receives writes via
-a blocking `mpsc` channel, blocks on the Tokio runtime handle to await the async `WriteHandler`,
-and sends the result back through the same channel,
-to achieve a clean separation between the synchronous FFI boundary and the fully async write path,
-accepting the overhead of a long-lived OS thread and the need to catch panics at the thread boundary.
+we decided to use a bounded `sync_channel` with nonblocking admission and a dedicated `std::thread` ("opcua-write-bridge") that awaits the async `WriteHandler` and logs confirmation failures,
+to achieve backpressure and a clean separation between the synchronous FFI boundary and the fully async write path,
+accepting the overhead of a long-lived OS thread and asynchronous rather than client-visible PLC confirmation.
 
 ### Rich Quality Semantics
 
@@ -212,11 +208,11 @@ accepting the complexity of propagating shutdown signals across all background t
 
 ### OPC UA Security (TLS/Certificates)
 
-In the context of deploying on an industrial network,
-facing potential eavesdropping or tampering,
-we decided to enable OPC UA secure channels with encryption and certificate-based authentication,
-to achieve confidentiality and integrity of OPC UA communications,
-accepting the complexity of certificate management and user provisioning.
+In the context of deploying on an industrial network with the safe open62541 server builder,
+facing its inability to enforce the exact configured endpoint mode/policy and client trust store,
+we decided to reject secure modes and unsupported certificate settings at startup until they can be implemented without implicit plaintext endpoints or accept-all verification,
+to achieve fail-closed behavior and prevent a false sense of security,
+accepting that current deployments are limited to SecurityPolicy#None and must use network isolation or an external security boundary for confidentiality and integrity.
 
 ### PLC Protocol Security
 

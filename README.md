@@ -25,7 +25,7 @@ Test functions are tagged with `#feature <ID>`.
 ### Protocol & Transport
 
 - [x] `UA-TCP` — UA-TCP Binary Protocol (`opc.tcp`)
-- [x] `UA-SECURE-CONV` — UA-SecureConversation (encrypted channels)
+- [-] `UA-SECURE-CONV` — UA-SecureConversation (encrypted channels)
 - [-] `UA-HTTPS` — HTTPS/SOAP Web Services transport
 - [-] `UA-REV-CONN` — Reverse Connect
 - [-] `UA-PUBSUB` — PubSub (MQTT / AMQP / UDP)
@@ -63,14 +63,14 @@ Test functions are tagged with `#feature <ID>`.
 ### Security
 
 - [x] `UA-SEC-NONE` — None Security Mode
-- [x] `UA-SEC-SIGN` — Sign Security Mode
-- [x] `UA-SEC-ENCRYPT` — SignAndEncrypt Security Mode
-- [x] `UA-SEC-POLICIES` — Security Policies (Basic128Rsa15, Basic256, Basic256Sha256)
+- [-] `UA-SEC-SIGN` — Sign Security Mode
+- [-] `UA-SEC-ENCRYPT` — SignAndEncrypt Security Mode
+- [-] `UA-SEC-POLICIES` — Secure Security Policies
 - [x] `UA-AUTH-ANON` — Anonymous Authentication
 - [ ] `UA-AUTH-PASS` — Username / Password Authentication
 - [-] `UA-AUTH-CERT` — X.509 Certificate Authentication
-- [ ] `UA-SEC-TRUST` — Trust Store
-- [ ] `UA-SEC-REJECT` — Rejected Certificate Store
+- [-] `UA-SEC-TRUST` — Trust Store
+- [-] `UA-SEC-REJECT` — Rejected Certificate Store
 
 ### Subscriptions & Events
 
@@ -150,14 +150,22 @@ nix develop
 Run the bridge with an example configuration:
 
 ```sh
-cargo run -p runtime -- examples/config.toml
+cargo run -p runtime -- --config examples/config.toml
 ```
 
 Or run the built binary directly:
 
 ```sh
-./target/release/opcua-plc-bridge path/to/config.toml
+./target/release/opcua-plc-bridge --config path/to/config.toml
 ```
+
+### Runtime safety and write behavior
+
+- Only `SecurityMode::None` with `SecurityPolicy::None` is currently supported. Secure modes, custom trust/reject stores, and custom certificate key-length settings are rejected at startup rather than silently weakened. Anonymous access control is enforced even when no login callback is configured.
+- Both write modes acknowledge the OPC UA client only after admission to a bounded queue. `ConfirmedAck` additionally waits for PLC confirmation asynchronously for diagnostics; it does not block other OPC UA reads, writes, subscriptions, or sessions. A full queue rejects the write immediately.
+- `write_queue_capacity` bounds the OPC UA admission queue (default 64). `write_confirm_timeout_ms` is the single end-to-end write deadline (default 5000 ms), while `driver_write_send_timeout_ms` caps only the driver-enqueue phase (default 2000 ms). Expired or abandoned requests are discarded before PLC transmission.
+- `io_timeout_ms` bounds individual Modbus and FINS/TCP operations (default 2000 ms). A timeout after transmission has an indeterminate outcome: the PLC may have applied the write, so it is not automatically retried.
+- Ctrl+C and Unix SIGTERM initiate graceful shutdown.
 
 ## Running the Tests
 
@@ -221,7 +229,7 @@ Download the latest binary from the [GitHub releases page](https://github.com/Bl
 
 ```sh
 chmod +x opcua-plc-bridge
-./opcua-plc-bridge path/to/config.toml
+./opcua-plc-bridge --config path/to/config.toml
 ```
 
 For production deployments behind a reverse proxy or load balancer, ensure the OPC UA TCP port (default 4840) is exposed.
@@ -240,7 +248,7 @@ docker run -d \
   -v /path/to/config.toml:/config.toml:ro \
   -p 4840:4840 \
   ghcr.io/bluesialia/opcua-plc-bridge:latest \
-  /config.toml
+  --config /config.toml
 ```
 
 To update, pull the new image and recreate the container:
@@ -254,7 +262,7 @@ docker run -d \
   -v /path/to/config.toml:/config.toml:ro \
   -p 4840:4840 \
   ghcr.io/bluesialia/opcua-plc-bridge:latest \
-  /config.toml
+  --config /config.toml
 ```
 
 Alternatively, pin to a specific version (`v1.2.3`) instead of `latest` for reproducible deployments.
