@@ -26,6 +26,19 @@ use crate::write_request::WriteRequest;
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+const FINS_TCP_HEADER_LEN: usize = 16;
+const FINS_TCP_MAGIC: &[u8; 4] = b"FINS";
+const FINS_TCP_FRAME_COMMAND: u32 = 0x0000_0002;
+const FINS_TCP_NODE_HANDSHAKE_COMMAND: u32 = 0x0000_0001;
+const FINS_TCP_NODE_REQUEST_LEN: usize = 20;
+const FINS_TCP_NODE_RESPONSE_LEN: usize = 24;
+const FINS_TCP_COMMAND_ERROR_LEN: usize = 8;
+/// Maximum FINS frame length after the FINS/TCP command and error fields.
+const MAX_FINS_FRAME_LEN: usize = 2012;
+
+/// Maximum number of words that fit in a single FINS request frame.
+const MAX_FINS_WORDS_PER_REQUEST: u32 = 999;
+
 /// ReadGroup precomputed from mappings — groups contiguous addresses within the same
 /// FINS area so the driver can perform bulk reads efficiently.
 ///
@@ -39,6 +52,12 @@ struct ReadGroup {
     mappings: Vec<TagMapping>,
 }
 
+struct FinsConnection {
+    stream: TcpStream,
+    client_node: u8,
+    server_node: u8,
+}
+
 /// FinsDriver holds connection state and interacts with the TagRegistry.
 pub struct FinsDriver {
     config: FinsConfig,
@@ -48,17 +67,111 @@ pub struct FinsDriver {
     /// Session id counter (atomic u8 to avoid async mutex contention).
     sid_counter: Arc<AtomicU8>,
     /// Connection guard.
-    conn: Mutex<Option<TcpStream>>,
+    conn: Mutex<Option<FinsConnection>>,
     /// Precomputed read groups derived from `config.mappings`.
     read_groups: Vec<ReadGroup>,
     health_tx: Arc<Mutex<Option<mpsc::Sender<Value>>>>,
 }
 
 impl FinsDriver {
-    /// Creates a new FinsDriver, precomputing read groups from the config mappings.
-    pub fn new(config: FinsConfig, registry: Arc<TagRegistry>) -> Self {
-        let (tx, rx) = mpsc::channel(256);
+    /// Validates the FINS configuration before constructing a driver.
+    pub fn validate_config(config: &FinsConfig) -> Result<(), DriverError> {
+        if config.io_timeout_ms == 0 {
+            return Err(DriverError::Other(
+                "FinsConfig io_timeout_ms must be nonzero".into(),
+            ));
+        }
+        if !(1..=MAX_FINS_WORDS_PER_REQUEST).contains(&config.max_words_per_request) {
+            return Err(DriverError::mapping(format!(
+                "FinsConfig max_words_per_request must be in 1..={MAX_FINS_WORDS_PER_REQUEST}, got {}",
+                config.max_words_per_request
+            )));
+        }
+        for m in &config.mappings {
+            if m.word_count == 0 {
+                return Err(DriverError::mapping(format!(
+                    "Mapping '{}' has zero word_count",
+                    m.tag_id
+                )));
+            }
+            if m.bit_offset >= 16 {
+                return Err(DriverError::mapping(format!(
+                    "Mapping '{}' has invalid bit_offset {} (must be 0..15)",
+                    m.tag_id, m.bit_offset
+                )));
+            }
+            if m.address > u32::from(u16::MAX) {
+                return Err(DriverError::mapping(format!(
+                    "Mapping '{}' address {} exceeds the 16-bit FINS address range",
+                    m.tag_id, m.address
+                )));
+            }
+            let end_address = m
+                .address
+                .checked_add(u32::from(m.word_count) - 1)
+                .ok_or_else(|| {
+                    DriverError::mapping(format!(
+                        "Mapping '{}' address {} + word_count {} overflows",
+                        m.tag_id, m.address, m.word_count
+                    ))
+                })?;
+            if end_address > u32::from(u16::MAX) {
+                return Err(DriverError::mapping(format!(
+                    "Mapping '{}' range {}..={} exceeds the 16-bit FINS address range",
+                    m.tag_id, m.address, end_address
+                )));
+            }
+            let required_words = match m.data_type {
+                TagDataType::Bool | TagDataType::UInt16 | TagDataType::Int16 => Some(1),
+                TagDataType::UInt32 | TagDataType::Int32 | TagDataType::Float => Some(2),
+                TagDataType::UInt64
+                | TagDataType::Int64
+                | TagDataType::Double
+                | TagDataType::DateTime => Some(4),
+                TagDataType::ByteString | TagDataType::String => None,
+            };
+            if let Some(required) = required_words
+                && m.word_count != required
+            {
+                return Err(DriverError::mapping(format!(
+                    "Mapping '{}' data_type {:?} requires exact word_count {}, got {}",
+                    m.tag_id, m.data_type, required, m.word_count
+                )));
+            }
+            if (m.byte_order == WordOrder::CDAB || m.byte_order == WordOrder::DCBA)
+                && m.word_count < 2
+            {
+                return Err(DriverError::mapping(format!(
+                    "Mapping '{}' uses byte_order {:?} which requires word_count >= 2",
+                    m.tag_id, m.byte_order
+                )));
+            }
+        }
 
+        let mut by_area: std::collections::HashMap<u8, Vec<&crate::mapping::TagMapping>> =
+            std::collections::HashMap::new();
+        for m in &config.mappings {
+            by_area.entry(m.area).or_default().push(m);
+        }
+        for (area, mut vecm) in by_area.into_iter() {
+            vecm.sort_by_key(|m| m.address);
+            for w in 0..vecm.len().saturating_sub(1) {
+                let cur = vecm[w];
+                let next = vecm[w + 1];
+                let cur_end = cur.address + (cur.word_count as u32) - 1;
+                if next.address <= cur_end {
+                    let next_end = next.address + (next.word_count as u32) - 1;
+                    return Err(DriverError::mapping(format!(
+                        "Overlapping FINS ranges for area 0x{:02X}: '{}'[{}..{}] overlaps '{}'[{}..{}]",
+                        area, cur.tag_id, cur.address, cur_end, next.tag_id, next.address, next_end
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_read_groups(config: &FinsConfig) -> Vec<ReadGroup> {
         // Precompute read groups from mappings: group contiguous addresses within each area.
         use std::collections::BTreeMap;
         let mut by_area: BTreeMap<u8, Vec<TagMapping>> = BTreeMap::new();
@@ -95,7 +208,7 @@ impl FinsDriver {
 
                 let total_words = end_addr - start_addr + 1;
                 // Split groups into chunks that fit within max_words_per_request.
-                let max_fins_words = config.max_words_per_request;
+                let max_fins_words = config.max_words_per_request.max(1);
                 let mut chunk_start = start_addr;
                 let mut remaining = total_words;
                 while remaining > 0 {
@@ -114,6 +227,18 @@ impl FinsDriver {
                 i = j;
             }
         }
+        read_groups
+    }
+
+    /// Creates a new FinsDriver, precomputing read groups from valid config mappings.
+    pub fn new(config: FinsConfig, registry: Arc<TagRegistry>) -> Self {
+        let (tx, rx) = mpsc::channel(256);
+
+        let read_groups = if Self::validate_config(&config).is_ok() {
+            Self::build_read_groups(&config)
+        } else {
+            Vec::new()
+        };
 
         Self {
             config,
@@ -132,38 +257,147 @@ impl FinsDriver {
         self.write_tx.clone()
     }
 
-    async fn connect_with_backoff(&self) -> Result<TcpStream, DriverError> {
-        let mut backoff = 1u64;
-        loop {
-            match TcpStream::connect(self.config.endpoint).await {
-                Ok(stream) => {
-                    info!(endpoint = %self.config.endpoint, "Connected to FINS PLC");
-                    return Ok(stream);
-                }
-                Err(e) => {
-                    warn!(error = %e, endpoint = %self.config.endpoint, "Failed to connect, retrying");
-                    time::sleep(Duration::from_secs(backoff)).await;
-                    backoff =
-                        std::cmp::min(backoff.saturating_mul(2), self.config.max_backoff_secs);
-                }
+    /// Establish one bounded connection attempt. Reconnect backoff is owned by the runtime.
+    async fn connect_once(&self) -> Result<FinsConnection, DriverError> {
+        let io_timeout = Duration::from_millis(self.config.io_timeout_ms);
+        let mut stream = time::timeout(io_timeout, TcpStream::connect(self.config.endpoint))
+            .await
+            .map_err(|_| DriverError::Timeout)?
+            .map_err(DriverError::Io)?;
+        match Self::perform_node_handshake(&mut stream, io_timeout).await {
+            Ok((client_node, server_node)) => {
+                info!(
+                    endpoint = %self.config.endpoint,
+                    client_node,
+                    server_node,
+                    "Connected to FINS PLC"
+                );
+                Ok(FinsConnection {
+                    stream,
+                    client_node,
+                    server_node,
+                })
+            }
+            Err(e) => {
+                error!(
+                    error = %e,
+                    endpoint = %self.config.endpoint,
+                    "FINS/TCP node-address handshake failed"
+                );
+                Err(e)
             }
         }
     }
 
+    async fn write_all_with_timeout(
+        stream: &mut TcpStream,
+        data: &[u8],
+        io_timeout: Duration,
+    ) -> Result<(), DriverError> {
+        time::timeout(io_timeout, stream.write_all(data))
+            .await
+            .map_err(|_| DriverError::Timeout)??;
+        Ok(())
+    }
+
+    async fn read_exact_with_timeout(
+        stream: &mut TcpStream,
+        buf: &mut [u8],
+        io_timeout: Duration,
+    ) -> Result<(), DriverError> {
+        time::timeout(io_timeout, stream.read_exact(buf))
+            .await
+            .map_err(|_| DriverError::Timeout)??;
+        Ok(())
+    }
+
+    fn build_node_handshake_request() -> Vec<u8> {
+        let mut buf = BytesMut::with_capacity(FINS_TCP_NODE_REQUEST_LEN);
+        buf.put_slice(FINS_TCP_MAGIC);
+        buf.put_u32(12);
+        buf.put_u32(0);
+        buf.put_u32(0);
+        buf.put_u32(0); // auto-assign client node
+        buf.to_vec()
+    }
+
+    fn parse_node_handshake_response(
+        response: &[u8; FINS_TCP_NODE_RESPONSE_LEN],
+    ) -> Result<(u8, u8), DriverError> {
+        if &response[0..4] != FINS_TCP_MAGIC {
+            return Err(DriverError::Protocol(
+                "Bad FINS/TCP node handshake magic".into(),
+            ));
+        }
+        let length = u32::from_be_bytes([response[4], response[5], response[6], response[7]]);
+        if length != 16 {
+            return Err(DriverError::Protocol(format!(
+                "Unexpected FINS/TCP node handshake length {length}"
+            )));
+        }
+        let command = u32::from_be_bytes([response[8], response[9], response[10], response[11]]);
+        if command != FINS_TCP_NODE_HANDSHAKE_COMMAND {
+            return Err(DriverError::Protocol(format!(
+                "Unexpected FINS/TCP node handshake command 0x{command:08X}"
+            )));
+        }
+        let error = u32::from_be_bytes([response[12], response[13], response[14], response[15]]);
+        if error != 0 {
+            return Err(DriverError::Protocol(format!(
+                "FINS/TCP node handshake error code 0x{error:08X}"
+            )));
+        }
+        let client_node =
+            u32::from_be_bytes([response[16], response[17], response[18], response[19]]);
+        let server_node =
+            u32::from_be_bytes([response[20], response[21], response[22], response[23]]);
+        if client_node > u32::from(u8::MAX) || server_node > u32::from(u8::MAX) {
+            return Err(DriverError::Protocol(format!(
+                "FINS/TCP node address out of range: client {client_node}, server {server_node}"
+            )));
+        }
+        Ok((client_node as u8, server_node as u8))
+    }
+
+    async fn perform_node_handshake(
+        stream: &mut TcpStream,
+        io_timeout: Duration,
+    ) -> Result<(u8, u8), DriverError> {
+        let request = Self::build_node_handshake_request();
+        Self::write_all_with_timeout(stream, &request, io_timeout).await?;
+        let mut response = [0u8; FINS_TCP_NODE_RESPONSE_LEN];
+        Self::read_exact_with_timeout(stream, &mut response, io_timeout).await?;
+        Self::parse_node_handshake_response(&response)
+    }
+
     fn wrap_fins_tcp(payload: &[u8]) -> Vec<u8> {
-        let mut buf = BytesMut::with_capacity(8 + payload.len());
-        buf.put(&b"FINS"[..]);
-        buf.put_u32(payload.len() as u32);
+        let length = FINS_TCP_COMMAND_ERROR_LEN as u32 + payload.len() as u32;
+        let mut buf = BytesMut::with_capacity(FINS_TCP_HEADER_LEN + payload.len());
+        buf.put_slice(FINS_TCP_MAGIC);
+        buf.put_u32(length);
+        buf.put_u32(FINS_TCP_FRAME_COMMAND);
+        buf.put_u32(0);
         buf.put_slice(payload);
         buf.to_vec()
     }
 
-    fn build_fins_frame(sid: u8, command: [u8; 2], params: &[u8]) -> Vec<u8> {
+    fn build_fins_frame(
+        client_node: u8,
+        server_node: u8,
+        sid: u8,
+        command: [u8; 2],
+        params: &[u8],
+    ) -> Vec<u8> {
         let mut v = Vec::with_capacity(10 + 2 + params.len());
         v.push(0x80); // ICF
         v.push(0x00); // RSV
         v.push(0x02); // GCT
-        v.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // addressing placeholders
+        v.push(0x00); // DNA
+        v.push(server_node); // DA1
+        v.push(0x00); // DA2
+        v.push(0x00); // SNA
+        v.push(client_node); // SA1
+        v.push(0x00); // SA2
         v.push(sid);
         v.push(command[0]);
         v.push(command[1]);
@@ -172,9 +406,8 @@ impl FinsDriver {
     }
 
     fn build_memory_read(area: u8, address: u32, bit_offset: u8, word_count: u16) -> Vec<u8> {
-        let mut p = Vec::with_capacity(7);
+        let mut p = Vec::with_capacity(6);
         p.push(area);
-        p.push(((address >> 16) & 0xFF) as u8);
         p.push(((address >> 8) & 0xFF) as u8);
         p.push((address & 0xFF) as u8);
         p.push(bit_offset);
@@ -183,9 +416,8 @@ impl FinsDriver {
     }
 
     fn build_memory_write(area: u8, address: u32, bit_offset: u8, words: &[u16]) -> Vec<u8> {
-        let mut p = Vec::with_capacity(7 + words.len() * 2);
+        let mut p = Vec::with_capacity(6 + words.len() * 2);
         p.push(area);
-        p.push(((address >> 16) & 0xFF) as u8);
         p.push(((address >> 8) & 0xFF) as u8);
         p.push((address & 0xFF) as u8);
         p.push(bit_offset);
@@ -196,17 +428,214 @@ impl FinsDriver {
         p
     }
 
-    fn parse_fins_response(frame: &[u8]) -> Result<(u8, u16, Vec<u8>), DriverError> {
+    fn parse_fins_tcp_header(header: &[u8; FINS_TCP_HEADER_LEN]) -> Result<usize, DriverError> {
+        if &header[0..4] != FINS_TCP_MAGIC {
+            return Err(DriverError::Protocol("Bad FINS/TCP magic".into()));
+        }
+        let command = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+        if command != FINS_TCP_FRAME_COMMAND {
+            return Err(DriverError::Protocol(format!(
+                "Unexpected FINS/TCP command 0x{command:08X}"
+            )));
+        }
+        let error = u32::from_be_bytes([header[12], header[13], header[14], header[15]]);
+        if error != 0 {
+            return Err(DriverError::Protocol(format!(
+                "FINS/TCP error code 0x{error:08X}"
+            )));
+        }
+        let length = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if length < FINS_TCP_COMMAND_ERROR_LEN {
+            return Err(DriverError::Protocol(format!(
+                "FINS/TCP length {length} is smaller than the command/error header"
+            )));
+        }
+        let frame_len = length - FINS_TCP_COMMAND_ERROR_LEN;
+        if frame_len > MAX_FINS_FRAME_LEN {
+            return Err(DriverError::Protocol(format!(
+                "FINS/TCP frame length {frame_len} exceeds maximum {MAX_FINS_FRAME_LEN}"
+            )));
+        }
+        Ok(frame_len)
+    }
+
+    async fn read_fins_tcp_frame(
+        stream: &mut TcpStream,
+        io_timeout: Duration,
+    ) -> Result<Vec<u8>, DriverError> {
+        let mut header = [0u8; FINS_TCP_HEADER_LEN];
+        Self::read_exact_with_timeout(stream, &mut header, io_timeout).await?;
+        let frame_len = Self::parse_fins_tcp_header(&header)?;
+        let mut frame = vec![0u8; frame_len];
+        Self::read_exact_with_timeout(stream, &mut frame, io_timeout).await?;
+        Ok(frame)
+    }
+
+    fn parse_fins_response(
+        frame: &[u8],
+        expected_command: [u8; 2],
+        expected_client_node: u8,
+        expected_server_node: u8,
+    ) -> Result<(u8, u16, Vec<u8>), DriverError> {
+        if frame.len() > MAX_FINS_FRAME_LEN {
+            return Err(DriverError::Protocol("Frame exceeds maximum length".into()));
+        }
+        // FINS response frame layout:
+        // [0] ICF, [1] RSV, [2] GCT, [3-5] DNA/DA1/DA2, [6-8] SNA/SA1/SA2,
+        // [9] SID, [10-11] Command, [12-13] EndCode, [14+] Data
         if frame.len() < 14 {
             return Err(DriverError::Protocol("Frame too short".into()));
         }
-        // FINS response frame layout:
-        // [0] ICF, [1] RSV, [2] GCT, [3-5] DNA, [6-8] SNA, [9] SID,
-        // [10-11] Command, [12-13] EndCode, [14+] Data
+        let icf = frame[0];
+        if icf & 0xC0 != 0xC0 {
+            return Err(DriverError::Protocol(format!(
+                "Unexpected FINS response ICF 0x{icf:02X}: expected response bits 0xC0"
+            )));
+        }
+        if frame[1] != 0 {
+            return Err(DriverError::Protocol(format!(
+                "Unexpected FINS response RSV 0x{:02X}",
+                frame[1]
+            )));
+        }
+        if frame[2] > 2 {
+            return Err(DriverError::Protocol(format!(
+                "Unexpected FINS response GCT {}",
+                frame[2]
+            )));
+        }
+        if frame[3] != 0 || frame[4] != expected_client_node || frame[5] != 0 {
+            return Err(DriverError::Protocol(format!(
+                "Unexpected FINS response destination {}/{}/{} (expected 0/{}/0)",
+                frame[3], frame[4], frame[5], expected_client_node
+            )));
+        }
+        if frame[6] != 0 || frame[7] != expected_server_node || frame[8] != 0 {
+            return Err(DriverError::Protocol(format!(
+                "Unexpected FINS response source {}/{}/{} (expected 0/{}/0)",
+                frame[6], frame[7], frame[8], expected_server_node
+            )));
+        }
+        let command = [frame[10], frame[11]];
+        if command != expected_command {
+            return Err(DriverError::Protocol(format!(
+                "Unexpected FINS response command {:02X}{:02X} (expected {:02X}{:02X})",
+                command[0], command[1], expected_command[0], expected_command[1]
+            )));
+        }
         let sid = frame[9];
         let end_code = u16::from_be_bytes([frame[12], frame[13]]);
         let data = frame[14..].to_vec();
         Ok((sid, end_code, data))
+    }
+
+    fn validate_write_word_count(mapping: &TagMapping, words: &[u16]) -> Result<(), DriverError> {
+        if words.is_empty() {
+            return Err(DriverError::mapping(format!(
+                "Write for tag '{}' must contain at least one word",
+                mapping.tag_id
+            )));
+        }
+        if words.len() > mapping.word_count as usize {
+            return Err(DriverError::mapping(format!(
+                "Write for tag '{}' requires {} words but mapping has word_count {}",
+                mapping.tag_id,
+                words.len(),
+                mapping.word_count
+            )));
+        }
+        Ok(())
+    }
+
+    fn prepare_write_words(
+        mapping: &TagMapping,
+        value: &TagValue,
+        max_words_per_request: u32,
+    ) -> Result<Vec<u16>, DriverError> {
+        if !value.matches(&mapping.data_type) {
+            return Err(DriverError::mapping(format!(
+                "Write value type {:?} does not match mapping '{}' data_type {:?}",
+                value.data_type(),
+                mapping.tag_id,
+                mapping.data_type
+            )));
+        }
+        let words = Self::tagvalue_to_words_standard(value)?;
+        let required_words: Option<usize> = match mapping.data_type {
+            TagDataType::Bool | TagDataType::UInt16 | TagDataType::Int16 => Some(1),
+            TagDataType::UInt32 | TagDataType::Int32 | TagDataType::Float => Some(2),
+            TagDataType::UInt64
+            | TagDataType::Int64
+            | TagDataType::Double
+            | TagDataType::DateTime => Some(4),
+            TagDataType::ByteString | TagDataType::String => None,
+        };
+        if let Some(required) = required_words {
+            if mapping.word_count as usize != required || words.len() != required {
+                return Err(DriverError::mapping(format!(
+                    "Write for tag '{}' data_type {:?} must emit exactly {} words (mapping word_count {}, produced {})",
+                    mapping.tag_id,
+                    mapping.data_type,
+                    required,
+                    mapping.word_count,
+                    words.len()
+                )));
+            }
+        } else {
+            if words.is_empty() {
+                return Err(DriverError::mapping(format!(
+                    "Write for tag '{}' produced zero words",
+                    mapping.tag_id
+                )));
+            }
+            let limit = (mapping.word_count as usize).min(max_words_per_request as usize);
+            if words.len() > limit {
+                return Err(DriverError::mapping(format!(
+                    "Write for tag '{}' produced {} words, exceeding limit {} (mapping word_count {}, max_words_per_request {})",
+                    mapping.tag_id,
+                    words.len(),
+                    limit,
+                    mapping.word_count,
+                    max_words_per_request
+                )));
+            }
+        }
+        Ok(words)
+    }
+
+    fn abandoned_write_reason(req: &WriteRequest) -> Option<&'static str> {
+        if req
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Some("Write request deadline expired before transmission");
+        }
+        if req.reply.as_ref().is_some_and(|reply| reply.is_closed()) {
+            return Some("Write reply receiver closed; request abandoned");
+        }
+        None
+    }
+
+    fn reject_abandoned_write(req: WriteRequest, reason: &str) {
+        if let Some(reply) = req.reply
+            && !reply.is_closed()
+        {
+            let _ = reply.send(Err(reason.to_string()));
+        }
+    }
+
+    fn mark_group_quality(&self, group: &ReadGroup, quality: TagQuality) {
+        for mapping in &group.mappings {
+            let _ = self
+                .registry
+                .set_tag_quality(mapping.tag_id.as_ref(), quality.clone());
+        }
+    }
+
+    fn mark_unvisited_groups_non_good(&self, start_idx: usize, quality: TagQuality) {
+        for group in self.read_groups.iter().skip(start_idx) {
+            self.mark_group_quality(group, quality.clone());
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -505,18 +934,24 @@ impl FinsDriver {
     /// driver-specific `DriverError`. The runtime-facing `ProtocolDriver` adapter
     /// calls this and converts errors into the boxed `DynDriverError`.
     async fn run_read_cycle_impl(&self) -> Result<(), DriverError> {
+        let io_timeout = Duration::from_millis(self.config.io_timeout_ms);
         {
             let maybe_conn = {
                 let mut guard = self.conn.lock().await;
                 guard.take()
             };
             if maybe_conn.is_none() {
-                match self.connect_with_backoff().await {
+                match self.connect_once().await {
                     Ok(s) => {
                         let mut guard = self.conn.lock().await;
                         *guard = Some(s);
                     }
                     Err(e) => {
+                        error!(error = ?e, "Failed to connect FINS PLC");
+                        self.mark_unvisited_groups_non_good(0, TagQuality::CommLost);
+                        let _ = self
+                            .send_health_event("connect_failed", Some(format!("{}", e)))
+                            .await;
                         return Err(e);
                     }
                 }
@@ -557,12 +992,16 @@ impl FinsDriver {
                             continue;
                         }
 
-                        let words = match Self::tagvalue_to_words_standard(&req.value) {
+                        let words = match Self::prepare_write_words(
+                            &mapping,
+                            &req.value,
+                            self.config.max_words_per_request,
+                        ) {
                             Ok(w) => w,
                             Err(e) => {
-                                warn!(error = %e, "Failed to convert TagValue to words for write");
+                                warn!(error = %e, "Rejected write value before FINS I/O");
                                 if let Some(reply) = req.reply {
-                                    let _ = reply.send(Err(format!("Conversion error: {}", e)));
+                                    let _ = reply.send(Err(e.to_string()));
                                 }
                                 continue;
                             }
@@ -589,23 +1028,23 @@ impl FinsDriver {
                             ordered_words.push(w);
                         }
 
-                        let sid = self.next_sid().await;
-                        let params = Self::build_memory_write(
-                            mapping.area,
-                            mapping.address,
-                            mapping.bit_offset,
-                            &ordered_words,
-                        );
-                        let fins_frame = Self::build_fins_frame(sid, [0x01, 0x02], &params);
-                        let wrapped = Self::wrap_fins_tcp(&fins_frame);
+                        if let Some(reason) = Self::abandoned_write_reason(&req) {
+                            debug!(
+                                tag = %req.tag_id,
+                                reason,
+                                "Discarding abandoned or expired write before reconnect"
+                            );
+                            Self::reject_abandoned_write(req, reason);
+                            continue;
+                        }
 
-                        let mut maybe_stream = {
+                        let mut maybe_conn = {
                             let mut guard = self.conn.lock().await;
                             guard.take()
                         };
-                        if maybe_stream.is_none() {
-                            match self.connect_with_backoff().await {
-                                Ok(s) => maybe_stream = Some(s),
+                        if maybe_conn.is_none() {
+                            match self.connect_once().await {
+                                Ok(conn) => maybe_conn = Some(conn),
                                 Err(e) => {
                                     error!(error = ?e, "Failed to reconnect for write");
                                     // Connection-level failure -> communication lost.
@@ -623,10 +1062,53 @@ impl FinsDriver {
                                 }
                             }
                         }
-                        let mut stream = maybe_stream.unwrap();
-                        if let Err(e) = stream.write_all(&wrapped).await {
+                        let mut conn = maybe_conn.unwrap();
+                        let client_node = conn.client_node;
+                        let server_node = conn.server_node;
+                        let sid = self.next_sid().await;
+                        let params = Self::build_memory_write(
+                            mapping.area,
+                            mapping.address,
+                            mapping.bit_offset,
+                            &ordered_words,
+                        );
+                        let fins_frame = Self::build_fins_frame(
+                            client_node,
+                            server_node,
+                            sid,
+                            [0x01, 0x02],
+                            &params,
+                        );
+                        let wrapped = Self::wrap_fins_tcp(&fins_frame);
+                        if let Some(reason) = Self::abandoned_write_reason(&req) {
+                            debug!(
+                                tag = %req.tag_id,
+                                reason,
+                                "Discarding abandoned or expired write before transmission"
+                            );
+                            {
+                                let mut guard = self.conn.lock().await;
+                                *guard = Some(conn);
+                            }
+                            Self::reject_abandoned_write(req, reason);
+                            continue;
+                        }
+                        if let Err(e) = Self::validate_write_word_count(&mapping, &ordered_words) {
+                            warn!(error = %e, "Write failed final mapping-capacity guard");
+                            {
+                                let mut guard = self.conn.lock().await;
+                                *guard = Some(conn);
+                            }
+                            if let Some(reply) = req.reply {
+                                let _ = reply.send(Err(e.to_string()));
+                            }
+                            continue;
+                        }
+                        if let Err(e) =
+                            Self::write_all_with_timeout(&mut conn.stream, &wrapped, io_timeout)
+                                .await
+                        {
                             error!(error = ?e, "IO error writing FINS write");
-                            maybe_stream = None;
                             // IO error on transport -> mark comms lost.
                             let _ = self
                                 .registry
@@ -635,47 +1117,37 @@ impl FinsDriver {
                                 let _ = reply.send(Err(format!("IO error: {}", e)));
                             }
                             let mut guard = self.conn.lock().await;
-                            *guard = maybe_stream;
+                            *guard = None;
                             continue;
                         }
-                        let mut header = [0u8; 8];
-                        if let Err(e) = stream.read_exact(&mut header).await {
-                            error!(error = ?e, "IO error reading FINS/TCP header for write");
-                            maybe_stream = None;
-                            // Read failure -> communication problem.
-                            let _ = self
-                                .registry
-                                .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
-                            if let Some(reply) = req.reply {
-                                let _ = reply.send(Err(format!("IO error: {}", e)));
+                        let payload = match Self::read_fins_tcp_frame(&mut conn.stream, io_timeout)
+                            .await
+                        {
+                            Ok(frame) => frame,
+                            Err(e) => {
+                                error!(error = ?e, "Failed to read FINS/TCP response for write");
+                                let _ = self
+                                    .registry
+                                    .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
+                                if let Some(reply) = req.reply {
+                                    let _ =
+                                        reply.send(Err(format!("FINS/TCP response error: {}", e)));
+                                }
+                                let mut guard = self.conn.lock().await;
+                                *guard = None;
+                                continue;
                             }
-                            let mut guard = self.conn.lock().await;
-                            *guard = maybe_stream;
-                            continue;
-                        }
-                        let mut cur = Cursor::new(&header[4..8]);
-                        let len =
-                            ReadBytesExt::read_u32::<BigEndian>(&mut cur).unwrap_or(0) as usize;
-                        let mut payload = vec![0u8; len];
-                        if let Err(e) = stream.read_exact(&mut payload).await {
-                            error!(error = ?e, "IO error reading FINS/TCP payload for write");
-                            maybe_stream = None;
-                            // Payload read error -> communication problem.
-                            let _ = self
-                                .registry
-                                .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
-                            if let Some(reply) = req.reply {
-                                let _ = reply.send(Err(format!("IO error: {}", e)));
-                            }
-                            let mut guard = self.conn.lock().await;
-                            *guard = maybe_stream;
-                            continue;
-                        }
+                        };
                         {
                             let mut guard = self.conn.lock().await;
-                            *guard = Some(stream);
+                            *guard = Some(conn);
                         }
-                        match Self::parse_fins_response(&payload) {
+                        match Self::parse_fins_response(
+                            &payload,
+                            [0x01, 0x02],
+                            client_node,
+                            server_node,
+                        ) {
                             Ok((resp_sid, end_code, _data)) => {
                                 if resp_sid != sid {
                                     warn!(
@@ -741,82 +1213,66 @@ impl FinsDriver {
             }
         }
 
-        for group in &self.read_groups {
-            let sid = self.next_sid().await;
-            let params =
-                Self::build_memory_read(group.area, group.start_address, 0, group.word_count);
-            let fins_frame = Self::build_fins_frame(sid, [0x01, 0x01], &params);
-            let wrapped = Self::wrap_fins_tcp(&fins_frame);
-
-            let mut maybe_stream = {
+        let mut first_error: Option<DriverError> = None;
+        for (group_idx, group) in self.read_groups.iter().enumerate() {
+            let mut maybe_conn = {
                 let mut guard = self.conn.lock().await;
                 guard.take()
             };
-            if maybe_stream.is_none() {
-                match self.connect_with_backoff().await {
-                    Ok(s) => maybe_stream = Some(s),
+            if maybe_conn.is_none() {
+                match self.connect_once().await {
+                    Ok(conn) => maybe_conn = Some(conn),
                     Err(e) => {
                         error!(error = ?e, "Failed to reconnect for read group");
-                        for mapping in &group.mappings {
-                            let _ = self
-                                .registry
-                                .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
-                        }
+                        self.mark_group_quality(group, TagQuality::CommLost);
+                        self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
                         let _ = self
                             .send_health_event("connect_failed", Some(format!("{}", e)))
                             .await;
+                        first_error = Some(e);
                         break;
                     }
                 }
             }
-            let mut stream = maybe_stream.unwrap();
-            if let Err(e) = stream.write_all(&wrapped).await {
+            let mut conn = maybe_conn.unwrap();
+            let client_node = conn.client_node;
+            let server_node = conn.server_node;
+            let sid = self.next_sid().await;
+            let params =
+                Self::build_memory_read(group.area, group.start_address, 0, group.word_count);
+            let fins_frame =
+                Self::build_fins_frame(client_node, server_node, sid, [0x01, 0x01], &params);
+            let wrapped = Self::wrap_fins_tcp(&fins_frame);
+            if let Err(e) =
+                Self::write_all_with_timeout(&mut conn.stream, &wrapped, io_timeout).await
+            {
                 error!(error = ?e, "IO error writing FINS read group");
-                maybe_stream = None;
-                for mapping in &group.mappings {
-                    let _ = self
-                        .registry
-                        .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
-                }
+                self.mark_group_quality(group, TagQuality::CommLost);
+                self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
                 let mut guard = self.conn.lock().await;
-                *guard = maybe_stream;
+                *guard = None;
+                first_error = Some(e);
                 break;
             }
 
-            let mut header = [0u8; 8];
-            if let Err(e) = stream.read_exact(&mut header).await {
-                error!(error = ?e, "IO error reading FINS/TCP header");
-                maybe_stream = None;
-                for mapping in &group.mappings {
-                    let _ = self
-                        .registry
-                        .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
+            let payload = match Self::read_fins_tcp_frame(&mut conn.stream, io_timeout).await {
+                Ok(frame) => frame,
+                Err(e) => {
+                    error!(error = ?e, "IO error reading FINS/TCP response");
+                    self.mark_group_quality(group, TagQuality::CommLost);
+                    self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
+                    let mut guard = self.conn.lock().await;
+                    *guard = None;
+                    first_error = Some(e);
+                    break;
                 }
-                let mut guard = self.conn.lock().await;
-                *guard = maybe_stream;
-                break;
-            }
-            let mut cur = Cursor::new(&header[4..8]);
-            let len = ReadBytesExt::read_u32::<BigEndian>(&mut cur).unwrap_or(0) as usize;
-            let mut payload = vec![0u8; len];
-            if let Err(e) = stream.read_exact(&mut payload).await {
-                error!(error = ?e, "IO error reading FINS/TCP payload");
-                maybe_stream = None;
-                for mapping in &group.mappings {
-                    let _ = self
-                        .registry
-                        .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
-                }
-                let mut guard = self.conn.lock().await;
-                *guard = maybe_stream;
-                break;
-            }
+            };
             {
                 let mut guard = self.conn.lock().await;
-                *guard = Some(stream);
+                *guard = Some(conn);
             }
 
-            match Self::parse_fins_response(&payload) {
+            match Self::parse_fins_response(&payload, [0x01, 0x01], client_node, server_node) {
                 Ok((resp_sid, end_code, payload_bytes)) => {
                     if resp_sid != sid {
                         warn!(
@@ -824,164 +1280,108 @@ impl FinsDriver {
                             got = resp_sid,
                             "SID mismatch on read response; dropping"
                         );
-                        for mapping in &group.mappings {
-                            let _ = self
-                                .registry
-                                .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
-                        }
-                    } else {
-                        if end_code != 0 {
-                            warn!(
-                                end_code = end_code,
-                                "FINS read returned non-zero end code; marking tags Error"
-                            );
-                            for mapping in &group.mappings {
-                                let _ = self.registry.set_tag_quality(
-                                    mapping.tag_id.as_ref(),
-                                    TagQuality::Error(format!("FINS end code: 0x{:04X}", end_code)),
-                                );
-                            }
-                            break;
-                        }
+                        self.mark_group_quality(group, TagQuality::CommLost);
+                        self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
+                        first_error = Some(DriverError::Protocol(format!(
+                            "SID mismatch: expected {sid}, got {resp_sid}"
+                        )));
+                        break;
+                    }
+                    if end_code != 0 {
+                        warn!(
+                            end_code = end_code,
+                            "FINS read returned non-zero end code; marking tags Error"
+                        );
+                        let quality =
+                            TagQuality::Error(format!("FINS end code: 0x{:04X}", end_code));
+                        self.mark_group_quality(group, quality.clone());
+                        self.mark_unvisited_groups_non_good(group_idx + 1, quality);
+                        first_error = Some(DriverError::Protocol(format!(
+                            "FINS end code: 0x{:04X}",
+                            end_code
+                        )));
+                        break;
+                    }
 
-                        let expected_len = (group.word_count as usize) * 2;
-                        let chunk_start = group.start_address;
-                        let chunk_end = group.start_address + (group.word_count as u32) - 1;
-                        if payload_bytes.len() < expected_len {
-                            for mapping in &group.mappings {
-                                let map_start = mapping.address;
-                                let map_end = mapping.address + (mapping.word_count as u32) - 1;
-                                if !(map_end < chunk_start || map_start > chunk_end) {
-                                    let _ = self.registry.set_tag_quality(
-                                        mapping.tag_id.as_ref(),
-                                        TagQuality::Error("short_payload".into()),
-                                    );
-                                }
+                    let expected_len = (group.word_count as usize) * 2;
+                    let chunk_start = group.start_address;
+                    let chunk_end = group.start_address + (group.word_count as u32) - 1;
+                    if payload_bytes.len() < expected_len {
+                        warn!(
+                            expected = expected_len,
+                            got = payload_bytes.len(),
+                            "Short FINS read payload; marking tags Error"
+                        );
+                        let quality = TagQuality::Error("short_payload".into());
+                        self.mark_group_quality(group, quality.clone());
+                        self.mark_unvisited_groups_non_good(group_idx + 1, quality);
+                        first_error = Some(DriverError::Protocol(format!(
+                            "Short FINS read payload: expected {expected_len} bytes, got {}",
+                            payload_bytes.len()
+                        )));
+                        break;
+                    }
+                    for mapping in &group.mappings {
+                        let map_start = mapping.address;
+                        let map_end = mapping.address + (mapping.word_count as u32) - 1;
+                        if map_end < chunk_start || map_start > chunk_end {
+                            continue;
+                        }
+                        let overlap_start = std::cmp::max(map_start, chunk_start);
+                        let overlap_end = std::cmp::min(map_end, chunk_end);
+                        let offset_words = (overlap_start - chunk_start) as usize;
+                        let len_words = (overlap_end - overlap_start + 1) as usize;
+                        let off_bytes = offset_words * 2;
+                        let len_bytes = len_words * 2;
+                        if off_bytes + len_bytes > payload_bytes.len() {
+                            warn!(tag = %mapping.tag_id, "Short payload for mapping; expected {} bytes, have {}", len_bytes, payload_bytes.len() - off_bytes);
+                            let _ = self.registry.set_tag_quality(
+                                mapping.tag_id.as_ref(),
+                                TagQuality::Error("short_payload".into()),
+                            );
+                            if first_error.is_none() {
+                                first_error = Some(DriverError::Protocol(format!(
+                                    "Short payload for tag '{}': expected {len_bytes} bytes",
+                                    mapping.tag_id.as_ref()
+                                )));
                             }
-                        } else {
-                            for mapping in &group.mappings {
-                                let map_start = mapping.address;
-                                let map_end = mapping.address + (mapping.word_count as u32) - 1;
-                                if map_end < chunk_start || map_start > chunk_end {
-                                    continue;
-                                }
-                                let overlap_start = std::cmp::max(map_start, chunk_start);
-                                let overlap_end = std::cmp::min(map_end, chunk_end);
-                                let offset_words = (overlap_start - chunk_start) as usize;
-                                let len_words = (overlap_end - overlap_start + 1) as usize;
-                                let off_bytes = offset_words * 2;
-                                let len_bytes = len_words * 2;
-                                if off_bytes + len_bytes > payload_bytes.len() {
-                                    warn!(tag = %mapping.tag_id, "Short payload for mapping; expected {} bytes, have {}", len_bytes, payload_bytes.len() - off_bytes);
-                                    let _ = self.registry.set_tag_quality(
-                                        mapping.tag_id.as_ref(),
-                                        TagQuality::Error("short_payload".into()),
-                                    );
-                                    continue;
-                                }
-                                let slice =
-                                    payload_bytes[off_bytes..off_bytes + len_bytes].to_vec();
-                                if let Err(e) = self.decode_and_update_tag(mapping, slice).await {
-                                    warn!(error = %e, tag = %mapping.tag_id, "Failed to decode or update tag; marking Error");
-                                    let _ = self.registry.set_tag_quality(
-                                        mapping.tag_id.as_ref(),
-                                        TagQuality::Error(format!("decode_failed: {}", e)),
-                                    );
-                                }
+                            continue;
+                        }
+                        let slice = payload_bytes[off_bytes..off_bytes + len_bytes].to_vec();
+                        if let Err(e) = self.decode_and_update_tag(mapping, slice).await {
+                            warn!(error = %e, tag = %mapping.tag_id, "Failed to decode or update tag; marking Error");
+                            let _ = self.registry.set_tag_quality(
+                                mapping.tag_id.as_ref(),
+                                TagQuality::Error(format!("decode_failed: {}", e)),
+                            );
+                            if first_error.is_none() {
+                                first_error = Some(e);
                             }
                         }
                     }
                 }
                 Err(e) => {
                     warn!(error = %e, "Failed to parse fins response; marking Error");
-                    for mapping in &group.mappings {
-                        let _ = self.registry.set_tag_quality(
-                            mapping.tag_id.as_ref(),
-                            TagQuality::Error(format!("parse_fins_resp: {}", e)),
-                        );
-                    }
+                    let quality = TagQuality::Error(format!("parse_fins_resp: {}", e));
+                    self.mark_group_quality(group, quality.clone());
+                    self.mark_unvisited_groups_non_good(group_idx + 1, quality);
+                    first_error = Some(e);
                     break;
                 }
             }
         }
 
-        Ok(())
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
 impl driver_common::ProtocolDriver for FinsDriver {
     fn validate(&self) -> Result<(), driver_common::DynDriverError> {
-        for m in &self.config.mappings {
-            if m.word_count == 0 {
-                return Err(Box::new(DriverError::mapping(format!(
-                    "Mapping '{}' has zero word_count",
-                    m.tag_id
-                ))));
-            }
-            if m.bit_offset >= 16 {
-                return Err(Box::new(DriverError::mapping(format!(
-                    "Mapping '{}' has invalid bit_offset {} (must be 0..15)",
-                    m.tag_id, m.bit_offset
-                ))));
-            }
-            match m.data_type {
-                TagDataType::Float | TagDataType::Int32 | TagDataType::UInt32
-                    if m.word_count < 2 =>
-                {
-                    return Err(Box::new(DriverError::mapping(format!(
-                        "Mapping '{}' data_type requires word_count >= 2",
-                        m.tag_id
-                    ))));
-                }
-                TagDataType::Double if m.word_count < 4 => {
-                    return Err(Box::new(DriverError::mapping(format!(
-                        "Mapping '{}' data_type 'Double' requires word_count >= 4",
-                        m.tag_id
-                    ))));
-                }
-                _ => {}
-            }
-            if (m.byte_order == WordOrder::CDAB || m.byte_order == WordOrder::DCBA)
-                && m.word_count < 2
-            {
-                return Err(Box::new(DriverError::mapping(format!(
-                    "Mapping '{}' uses byte_order {:?} which requires word_count >= 2",
-                    m.tag_id, m.byte_order
-                ))));
-            }
-        }
-
-        let mut by_area: std::collections::HashMap<u8, Vec<&crate::mapping::TagMapping>> =
-            std::collections::HashMap::new();
-        for m in &self.config.mappings {
-            by_area.entry(m.area).or_default().push(m);
-        }
-        for (_area, mut vecm) in by_area.into_iter() {
-            vecm.sort_by_key(|m| m.address);
-            for w in 0..vecm.len().saturating_sub(1) {
-                let cur = vecm[w];
-                let next = vecm[w + 1];
-                let cur_end = cur
-                    .address
-                    .saturating_add(cur.word_count as u32)
-                    .saturating_sub(1);
-                if next.address <= cur_end {
-                    return Err(Box::new(DriverError::mapping(format!(
-                        "Overlapping FINS ranges for area 0x{:02X}: '{}'[{}..{}] overlaps '{}'[{}..{}]",
-                        _area,
-                        cur.tag_id,
-                        cur.address,
-                        cur_end,
-                        next.tag_id,
-                        next.address,
-                        next.address
-                            .saturating_add(next.word_count as u32)
-                            .saturating_sub(1)
-                    ))));
-                }
-            }
-        }
-        Ok(())
+        Self::validate_config(&self.config)
+            .map_err(|e| Box::new(e) as driver_common::DynDriverError)
     }
 
     fn read_cycle(
@@ -1011,6 +1411,7 @@ impl driver_common::ProtocolDriver for FinsDriver {
                 tag_id: tag_id.to_string(),
                 value,
                 reply: Some(tx),
+                deadline: None,
             };
 
             // Enqueue the write request in the driver's write queue.
@@ -1059,9 +1460,505 @@ mod tests {
     /// #feature DRV-FINS
     #[tokio::test]
     async fn build_and_wrap_frame() {
-        let payload = vec![1, 2, 3];
+        let payload = vec![0x80, 0x00, 0x02, 0x00];
         let wrapped = FinsDriver::wrap_fins_tcp(&payload);
-        assert!(wrapped.starts_with(b"FINS"));
+        assert_eq!(wrapped.len(), 16 + payload.len());
+        assert_eq!(&wrapped[0..4], b"FINS");
+        assert_eq!(
+            u32::from_be_bytes(wrapped[4..8].try_into().unwrap()),
+            8 + payload.len() as u32
+        );
+        assert_eq!(u32::from_be_bytes(wrapped[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_be_bytes(wrapped[12..16].try_into().unwrap()), 0);
+        assert_eq!(&wrapped[16..], payload.as_slice());
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn memory_read_and_write_use_two_byte_address() {
+        assert_eq!(
+            FinsDriver::build_memory_read(0x82, 100, 0, 2),
+            vec![0x82, 0x00, 0x64, 0x00, 0x00, 0x02]
+        );
+        assert_eq!(
+            FinsDriver::build_memory_write(0x82, 100, 0, &[0x1234, 0xABCD]),
+            vec![0x82, 0x00, 0x64, 0x00, 0x00, 0x02, 0x12, 0x34, 0xAB, 0xCD]
+        );
+    }
+
+    fn fins_response_frame(
+        icf: u8,
+        client_node: u8,
+        server_node: u8,
+        sid: u8,
+        command: [u8; 2],
+        end_code: u16,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = vec![
+            icf,
+            0x00,
+            0x02,
+            0x00,
+            client_node,
+            0x00,
+            0x00,
+            server_node,
+            0x00,
+            sid,
+            command[0],
+            command[1],
+            (end_code >> 8) as u8,
+            end_code as u8,
+        ];
+        frame.extend_from_slice(data);
+        frame
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn parse_fins_response_accepts_data_and_14_byte_error_frames() {
+        let frame = fins_response_frame(
+            0xC0,
+            0x11,
+            0x05,
+            7,
+            [0x01, 0x01],
+            0,
+            &[0x12, 0x34, 0x56, 0x78],
+        );
+        let (sid, end_code, data) =
+            FinsDriver::parse_fins_response(&frame, [0x01, 0x01], 0x11, 0x05).unwrap();
+        assert_eq!(sid, 7);
+        assert_eq!(end_code, 0);
+        assert_eq!(data, vec![0x12, 0x34, 0x56, 0x78]);
+
+        let error_frame = fins_response_frame(0xC0, 0x11, 0x05, 10, [0x01, 0x01], 0x1101, &[]);
+        let (sid, end_code, data) =
+            FinsDriver::parse_fins_response(&error_frame, [0x01, 0x01], 0x11, 0x05).unwrap();
+        assert_eq!(sid, 10);
+        assert_eq!(end_code, 0x1101);
+        assert!(data.is_empty());
+
+        let gateway_frame = fins_response_frame(0xC1, 0x11, 0x05, 7, [0x01, 0x01], 0, &[]);
+        assert!(FinsDriver::parse_fins_response(&gateway_frame, [0x01, 0x01], 0x11, 0x05).is_ok());
+
+        assert!(FinsDriver::parse_fins_response(&[0u8; 12], [0x01, 0x01], 0x11, 0x05).is_err());
+        assert!(FinsDriver::parse_fins_response(&[0u8; 13], [0x01, 0x01], 0x11, 0x05).is_err());
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn parse_fins_response_validates_command_address_and_icf() {
+        let good = fins_response_frame(0xC0, 0x11, 0x05, 7, [0x01, 0x01], 0, &[]);
+        assert!(FinsDriver::parse_fins_response(&good, [0x01, 0x01], 0x11, 0x05).is_ok());
+
+        let wrong_command = fins_response_frame(0xC0, 0x11, 0x05, 7, [0x01, 0x02], 0, &[]);
+        assert!(FinsDriver::parse_fins_response(&wrong_command, [0x01, 0x01], 0x11, 0x05).is_err());
+
+        let wrong_da1 = fins_response_frame(0xC0, 0x05, 0x05, 7, [0x01, 0x01], 0, &[]);
+        assert!(FinsDriver::parse_fins_response(&wrong_da1, [0x01, 0x01], 0x11, 0x05).is_err());
+
+        let wrong_sa1 = fins_response_frame(0xC0, 0x11, 0x11, 7, [0x01, 0x01], 0, &[]);
+        assert!(FinsDriver::parse_fins_response(&wrong_sa1, [0x01, 0x01], 0x11, 0x05).is_err());
+
+        let wrong_network = fins_response_frame(0xC0, 0x11, 0x05, 7, [0x01, 0x01], 0, &[]);
+        let mut wrong_network = wrong_network;
+        wrong_network[3] = 1;
+        assert!(FinsDriver::parse_fins_response(&wrong_network, [0x01, 0x01], 0x11, 0x05).is_err());
+
+        let wrong_icf = fins_response_frame(0x80, 0x11, 0x05, 7, [0x01, 0x01], 0, &[]);
+        assert!(FinsDriver::parse_fins_response(&wrong_icf, [0x01, 0x01], 0x11, 0x05).is_err());
+
+        let missing_command_bit = fins_response_frame(0x40, 0x11, 0x05, 7, [0x01, 0x01], 0, &[]);
+        assert!(
+            FinsDriver::parse_fins_response(&missing_command_bit, [0x01, 0x01], 0x11, 0x05)
+                .is_err()
+        );
+
+        let mut wrong_rsv = good.clone();
+        wrong_rsv[1] = 1;
+        assert!(FinsDriver::parse_fins_response(&wrong_rsv, [0x01, 0x01], 0x11, 0x05).is_err());
+
+        let mut wrong_gct = good;
+        wrong_gct[2] = 3;
+        assert!(FinsDriver::parse_fins_response(&wrong_gct, [0x01, 0x01], 0x11, 0x05).is_err());
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn node_handshake_request_and_response_are_byte_exact() {
+        assert_eq!(
+            FinsDriver::build_node_handshake_request(),
+            vec![
+                b'F', b'I', b'N', b'S', 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            ]
+        );
+
+        let mut response = [0u8; 24];
+        response[0..4].copy_from_slice(b"FINS");
+        response[4..8].copy_from_slice(&16u32.to_be_bytes());
+        response[8..12].copy_from_slice(&1u32.to_be_bytes());
+        response[12..16].copy_from_slice(&0u32.to_be_bytes());
+        response[16..20].copy_from_slice(&0x0000_0011u32.to_be_bytes());
+        response[20..24].copy_from_slice(&0x0000_0005u32.to_be_bytes());
+        assert_eq!(
+            FinsDriver::parse_node_handshake_response(&response).unwrap(),
+            (0x11, 0x05)
+        );
+
+        let mut bad_magic = response;
+        bad_magic[0] = b'X';
+        assert!(FinsDriver::parse_node_handshake_response(&bad_magic).is_err());
+
+        let mut bad_length = response;
+        bad_length[4..8].copy_from_slice(&12u32.to_be_bytes());
+        assert!(FinsDriver::parse_node_handshake_response(&bad_length).is_err());
+
+        let mut bad_command = response;
+        bad_command[8..12].copy_from_slice(&2u32.to_be_bytes());
+        assert!(FinsDriver::parse_node_handshake_response(&bad_command).is_err());
+
+        let mut handshake_error = response;
+        handshake_error[12..16].copy_from_slice(&1u32.to_be_bytes());
+        assert!(FinsDriver::parse_node_handshake_response(&handshake_error).is_err());
+
+        let mut bad_node = response;
+        bad_node[16..20].copy_from_slice(&0x0000_0100u32.to_be_bytes());
+        assert!(FinsDriver::parse_node_handshake_response(&bad_node).is_err());
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn fins_frame_uses_assigned_da1_and_sa1_nodes() {
+        let frame = FinsDriver::build_fins_frame(0x11, 0x05, 0x33, [0x01, 0x01], &[0xAA]);
+        assert_eq!(
+            frame,
+            vec![
+                0x80, 0x00, 0x02, 0x00, 0x05, 0x00, 0x00, 0x11, 0x00, 0x33, 0x01, 0x01, 0xAA
+            ]
+        );
+        assert_eq!(frame[4], 0x05);
+        assert_eq!(frame[7], 0x11);
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn parse_fins_tcp_header_validates_fields_and_caps_length() {
+        let mut header = [0u8; 16];
+        header[0..4].copy_from_slice(b"FINS");
+        header[4..8].copy_from_slice(&(8u32 + 14).to_be_bytes());
+        header[8..12].copy_from_slice(&2u32.to_be_bytes());
+        assert_eq!(FinsDriver::parse_fins_tcp_header(&header).unwrap(), 14);
+
+        let mut bad_magic = header;
+        bad_magic[0] = b'X';
+        assert!(FinsDriver::parse_fins_tcp_header(&bad_magic).is_err());
+
+        let mut bad_command = header;
+        bad_command[8..12].copy_from_slice(&3u32.to_be_bytes());
+        assert!(FinsDriver::parse_fins_tcp_header(&bad_command).is_err());
+
+        let mut tcp_error = header;
+        tcp_error[12..16].copy_from_slice(&1u32.to_be_bytes());
+        assert!(FinsDriver::parse_fins_tcp_header(&tcp_error).is_err());
+
+        let mut too_short = header;
+        too_short[4..8].copy_from_slice(&4u32.to_be_bytes());
+        assert!(FinsDriver::parse_fins_tcp_header(&too_short).is_err());
+
+        let mut too_large = header;
+        too_large[4..8].copy_from_slice(&((8 + MAX_FINS_FRAME_LEN + 1) as u32).to_be_bytes());
+        assert!(FinsDriver::parse_fins_tcp_header(&too_large).is_err());
+    }
+
+    fn driver_with_mapping(mapping: TagMapping) -> FinsDriver {
+        let def = core_model::TagDefinition::new(
+            mapping.tag_id.as_ref(),
+            mapping.tag_id.as_ref(),
+            "D0",
+            mapping.data_type.clone(),
+            "plc",
+        );
+        let registry =
+            Arc::new(core_model::TagRegistry::from_definitions(&[def]).expect("registry"));
+        let cfg = FinsConfig::new(
+            "plc",
+            SocketAddr::from(([127, 0, 0, 1], 9600)),
+            100,
+            vec![mapping],
+        );
+        FinsDriver::new(cfg, registry)
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn validate_rejects_zero_io_timeout() {
+        use driver_common::ProtocolDriver;
+
+        let mapping = TagMapping::new(
+            "tag",
+            0x82,
+            100,
+            0,
+            1,
+            false,
+            WordOrder::ABCD,
+            TagDataType::UInt16,
+        );
+        let def = core_model::TagDefinition::new(
+            mapping.tag_id.as_ref(),
+            mapping.tag_id.as_ref(),
+            "D0",
+            mapping.data_type.clone(),
+            "plc",
+        );
+        let registry =
+            Arc::new(core_model::TagRegistry::from_definitions(&[def]).expect("registry"));
+        let mut cfg = FinsConfig::new(
+            "plc",
+            SocketAddr::from(([127, 0, 0, 1], 9600)),
+            100,
+            vec![mapping],
+        );
+        cfg.io_timeout_ms = 0;
+        let drv = FinsDriver::new(cfg, registry);
+        assert!(drv.validate().is_err());
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn validate_requires_exact_fixed_type_word_widths() {
+        use driver_common::ProtocolDriver;
+
+        let valid = [
+            (TagDataType::Bool, 1),
+            (TagDataType::UInt16, 1),
+            (TagDataType::Int16, 1),
+            (TagDataType::UInt32, 2),
+            (TagDataType::Int32, 2),
+            (TagDataType::Float, 2),
+            (TagDataType::UInt64, 4),
+            (TagDataType::Int64, 4),
+            (TagDataType::Double, 4),
+            (TagDataType::DateTime, 4),
+            (TagDataType::ByteString, 3),
+            (TagDataType::String, 5),
+        ];
+        for (dt, word_count) in valid {
+            let mapping = TagMapping::new(
+                "tag",
+                0x82,
+                100,
+                0,
+                word_count,
+                false,
+                WordOrder::ABCD,
+                dt.clone(),
+            );
+            assert!(
+                driver_with_mapping(mapping).validate().is_ok(),
+                "expected {:?} with word_count {} to validate",
+                dt,
+                word_count
+            );
+        }
+
+        let invalid = [
+            (TagDataType::Bool, 2),
+            (TagDataType::UInt16, 2),
+            (TagDataType::Int16, 2),
+            (TagDataType::UInt32, 1),
+            (TagDataType::Int32, 3),
+            (TagDataType::Float, 1),
+            (TagDataType::UInt64, 2),
+            (TagDataType::Int64, 5),
+            (TagDataType::Double, 2),
+            (TagDataType::DateTime, 2),
+        ];
+        for (dt, word_count) in invalid {
+            let mapping = TagMapping::new(
+                "tag",
+                0x82,
+                100,
+                0,
+                word_count,
+                false,
+                WordOrder::ABCD,
+                dt.clone(),
+            );
+            assert!(
+                driver_with_mapping(mapping).validate().is_err(),
+                "expected {:?} with word_count {} to be rejected",
+                dt,
+                word_count
+            );
+        }
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn validate_write_word_count_rejects_overflow() {
+        let mapping = TagMapping::new(
+            "tag",
+            0x82,
+            100,
+            0,
+            2,
+            true,
+            WordOrder::ABCD,
+            TagDataType::String,
+        );
+        assert!(FinsDriver::validate_write_word_count(&mapping, &[1, 2]).is_ok());
+        assert!(FinsDriver::validate_write_word_count(&mapping, &[1]).is_ok());
+        assert!(FinsDriver::validate_write_word_count(&mapping, &[1, 2, 3]).is_err());
+        assert!(FinsDriver::validate_write_word_count(&mapping, &[]).is_err());
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn validate_config_rejects_invalid_max_words_per_request() {
+        let base_cfg = |max_words| FinsConfig {
+            name: "t".into(),
+            endpoint: SocketAddr::from(([127, 0, 0, 1], 9600)),
+            cycle_ms: 100,
+            keepalive_secs: 30,
+            max_backoff_secs: 30,
+            io_timeout_ms: 2000,
+            mappings: vec![],
+            max_words_per_request: max_words,
+        };
+        assert!(FinsDriver::validate_config(&base_cfg(0)).is_err());
+        assert!(FinsDriver::validate_config(&base_cfg(1000)).is_err());
+        assert!(FinsDriver::validate_config(&base_cfg(1)).is_ok());
+        assert!(FinsDriver::validate_config(&base_cfg(999)).is_ok());
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn validate_config_rejects_end_address_overflow() {
+        let mapping = TagMapping::new(
+            "tag",
+            0x82,
+            0xFFFF,
+            0,
+            2,
+            true,
+            WordOrder::ABCD,
+            TagDataType::UInt32,
+        );
+        let cfg = FinsConfig::new(
+            "t",
+            SocketAddr::from(([127, 0, 0, 1], 9600)),
+            100,
+            vec![mapping],
+        );
+        assert!(FinsDriver::validate_config(&cfg).is_err());
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn constructor_with_zero_max_words_returns_without_groups() {
+        let mapping = TagMapping::new(
+            "tag",
+            0x82,
+            100,
+            0,
+            1,
+            true,
+            WordOrder::ABCD,
+            TagDataType::UInt16,
+        );
+        let def = core_model::TagDefinition::new(
+            mapping.tag_id.as_ref(),
+            mapping.tag_id.as_ref(),
+            "D0",
+            mapping.data_type.clone(),
+            "plc",
+        );
+        let registry =
+            Arc::new(core_model::TagRegistry::from_definitions(&[def]).expect("registry"));
+        let mut cfg = FinsConfig::new(
+            "t",
+            SocketAddr::from(([127, 0, 0, 1], 9600)),
+            100,
+            vec![mapping],
+        );
+        cfg.max_words_per_request = 0;
+        let drv = FinsDriver::new(cfg, registry);
+        assert!(drv.read_groups.is_empty());
+        use driver_common::ProtocolDriver;
+        assert!(drv.validate().is_err());
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn prepare_write_words_rejects_invalid_values() {
+        let string_mapping = TagMapping::new(
+            "tag",
+            0x82,
+            100,
+            0,
+            4,
+            true,
+            WordOrder::ABCD,
+            TagDataType::String,
+        );
+        assert!(
+            FinsDriver::prepare_write_words(&string_mapping, &TagValue::String(String::new()), 999)
+                .is_err()
+        );
+        assert!(
+            FinsDriver::prepare_write_words(
+                &string_mapping,
+                &TagValue::ByteString(Vec::new()),
+                999
+            )
+            .is_err()
+        );
+        assert!(
+            FinsDriver::prepare_write_words(
+                &string_mapping,
+                &TagValue::String("abcdefgh".into()),
+                2
+            )
+            .is_err()
+        );
+        assert!(
+            FinsDriver::prepare_write_words(&string_mapping, &TagValue::String("abcd".into()), 2)
+                .is_ok()
+        );
+
+        let u32_mapping = TagMapping::new(
+            "tag",
+            0x82,
+            100,
+            0,
+            2,
+            true,
+            WordOrder::ABCD,
+            TagDataType::UInt32,
+        );
+        assert!(FinsDriver::prepare_write_words(&u32_mapping, &TagValue::UInt16(1), 999).is_err());
+        let u32_words =
+            FinsDriver::prepare_write_words(&u32_mapping, &TagValue::UInt32(1), 999).unwrap();
+        assert_eq!(u32_words.len(), 2);
+
+        let under_width_mapping = TagMapping::new(
+            "tag",
+            0x82,
+            100,
+            0,
+            1,
+            true,
+            WordOrder::ABCD,
+            TagDataType::UInt32,
+        );
+        assert!(
+            FinsDriver::prepare_write_words(&under_width_mapping, &TagValue::UInt32(1), 999)
+                .is_err()
+        );
     }
 
     /// #feature DRV-FINS
@@ -1073,6 +1970,7 @@ mod tests {
             cycle_ms: 100,
             keepalive_secs: 30,
             max_backoff_secs: 30,
+            io_timeout_ms: 2000,
             mappings: vec![],
             max_words_per_request: 960,
         };
@@ -1089,19 +1987,20 @@ mod tests {
     /// #feature DRV-FINS
     #[tokio::test]
     async fn validate_and_split_read_groups() {
-        // Simple instantiation test to ensure precomputation runs.
+        // Ensure validated configs still precompute read groups.
         let cfg = FinsConfig {
             name: "t2".into(),
             endpoint: SocketAddr::from(([127, 0, 0, 1], 9600)),
             cycle_ms: 100,
             keepalive_secs: 30,
             max_backoff_secs: 30,
+            io_timeout_ms: 2000,
             mappings: vec![TagMapping::new(
                 Arc::from("t1"),
                 0x82,
                 100,
                 0,
-                2,
+                1,
                 true,
                 WordOrder::ABCD,
                 TagDataType::UInt16,

@@ -20,6 +20,11 @@ fn default_max_fins_words() -> u32 {
     960
 }
 
+/// Default IO timeout in milliseconds for FINS/TCP operations.
+fn default_io_timeout_ms() -> u64 {
+    2000
+}
+
 /// Configuration for a FINS/TCP driver instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinsConfig {
@@ -39,6 +44,10 @@ pub struct FinsConfig {
     /// Maximum reconnect backoff in seconds (default: 30).
     #[serde(default = "default_max_backoff_secs")]
     pub max_backoff_secs: u64,
+
+    /// IO timeout in milliseconds for FINS/TCP operations (default: 2000).
+    #[serde(default = "default_io_timeout_ms")]
+    pub io_timeout_ms: u64,
 
     /// Per-tag mappings for this PLC instance.
     pub mappings: Vec<TagMapping>,
@@ -62,6 +71,7 @@ impl FinsConfig {
             cycle_ms,
             keepalive_secs: default_keepalive_secs(),
             max_backoff_secs: default_max_backoff_secs(),
+            io_timeout_ms: default_io_timeout_ms(),
             mappings,
             max_words_per_request: default_max_fins_words(),
         }
@@ -84,11 +94,13 @@ mod tests {
             cycle_ms: 100,
             keepalive_secs: default_keepalive_secs(),
             max_backoff_secs: default_max_backoff_secs(),
+            io_timeout_ms: default_io_timeout_ms(),
             mappings: vec![],
             max_words_per_request: default_max_fins_words(),
         };
         assert_eq!(cfg.keepalive_secs, 30);
         assert_eq!(cfg.max_backoff_secs, 30);
+        assert_eq!(cfg.io_timeout_ms, 2000);
     }
 
     /// #feature DRV-FINS
@@ -112,6 +124,7 @@ mod tests {
         );
         assert_eq!(cfg.name, "plc-1");
         assert_eq!(cfg.cycle_ms, 200);
+        assert_eq!(cfg.io_timeout_ms, 2000);
         assert_eq!(cfg.mappings.len(), 1);
     }
 }

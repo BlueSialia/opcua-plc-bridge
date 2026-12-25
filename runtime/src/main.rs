@@ -84,6 +84,7 @@ async fn setup_fins_driver(
         cycle_ms: plc.cycle_ms,
         keepalive_secs: plc.keepalive_secs.unwrap_or(30),
         max_backoff_secs: plc.max_backoff_secs.unwrap_or(30),
+        io_timeout_ms: plc.io_timeout_ms.unwrap_or(2000),
         mappings,
         max_words_per_request: plc.max_words_per_request.unwrap_or(960),
     };

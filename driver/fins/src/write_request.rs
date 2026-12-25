@@ -16,6 +16,9 @@ pub struct WriteRequest {
 
     /// Optional reply channel for driver-level confirmation.
     pub reply: Option<oneshot::Sender<Result<(), String>>>,
+
+    /// Optional transmission deadline; requests past it are discarded without PLC I/O.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl WriteRequest {
@@ -25,12 +28,19 @@ impl WriteRequest {
             tag_id: tag_id.into(),
             value,
             reply: None,
+            deadline: None,
         }
     }
 
     /// Attach a reply channel to the request, returning the modified request.
     pub fn with_reply(mut self, tx: oneshot::Sender<Result<(), String>>) -> Self {
         self.reply = Some(tx);
+        self
+    }
+
+    /// Attach a transmission deadline to the request, returning the modified request.
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 
@@ -56,6 +66,16 @@ mod tests {
         let (tx, _rx) = oneshot::channel::<Result<(), String>>();
         let req2 = req.with_reply(tx);
         assert!(req2.reply.is_some());
+    }
+
+    /// #feature DRV-FINS
+    #[test]
+    fn create_with_deadline() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let req = WriteRequest::new("PLC::Tag1", CMTagValue::UInt16(42));
+        assert!(req.deadline.is_none());
+        let req = req.with_deadline(deadline);
+        assert_eq!(req.deadline, Some(deadline));
     }
 
     /// #feature DRV-FINS
