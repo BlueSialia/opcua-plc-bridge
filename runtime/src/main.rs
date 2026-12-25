@@ -88,10 +88,9 @@ async fn setup_fins_driver(
         mappings,
         max_words_per_request: plc.max_words_per_request.unwrap_or(960),
     };
-    let fins_drv = Arc::new(FinsDriver::new(fins_cfg, registry.clone()));
-
-    driver_common::ProtocolDriver::validate(fins_drv.as_ref())
+    FinsDriver::validate_config(&fins_cfg)
         .map_err(|e| anyhow!("FINS driver validation failed for {}: {}", plc.name, e))?;
+    let fins_drv = Arc::new(FinsDriver::new(fins_cfg, registry.clone()));
 
     let sender = fins_drv.write_sender();
     let _ = fins_drv.set_health_sender(health_tx.clone()).await;

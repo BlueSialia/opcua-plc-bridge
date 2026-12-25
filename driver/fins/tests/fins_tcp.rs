@@ -1,0 +1,422 @@
+//! Integration tests for the FINS/TCP driver using an in-process fake PLC server.
+
+use core_model::{TagDataType, TagDefinition, TagQuality, TagRegistry, TagValue, WordOrder};
+use driver_common::ProtocolDriver;
+use driver_fins::{FinsConfig, FinsDriver, TagMapping, WriteRequest};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use time::OffsetDateTime;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+const CLIENT_NODE: u8 = 0x11;
+const SERVER_NODE: u8 = 0x05;
+
+fn tcp_response(fins_frame: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + fins_frame.len());
+    out.extend_from_slice(b"FINS");
+    out.extend_from_slice(&(8u32 + fins_frame.len() as u32).to_be_bytes());
+    out.extend_from_slice(&2u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(fins_frame);
+    out
+}
+
+fn fins_response_frame(
+    icf: u8,
+    client_node: u8,
+    server_node: u8,
+    sid: u8,
+    command: [u8; 2],
+    end_code: u16,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut frame = vec![
+        icf,
+        0x00,
+        0x02,
+        0x00,
+        client_node,
+        0x00,
+        0x00,
+        server_node,
+        0x00,
+        sid,
+        command[0],
+        command[1],
+        (end_code >> 8) as u8,
+        end_code as u8,
+    ];
+    frame.extend_from_slice(data);
+    frame
+}
+
+async fn perform_node_handshake(socket: &mut TcpStream, client_node: u8, server_node: u8) {
+    let mut request = [0u8; 20];
+    socket
+        .read_exact(&mut request)
+        .await
+        .expect("read node handshake request");
+    assert_eq!(
+        request,
+        [
+            b'F', b'I', b'N', b'S', 0x00, 0x00, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]
+    );
+
+    let mut response = [0u8; 24];
+    response[0..4].copy_from_slice(b"FINS");
+    response[4..8].copy_from_slice(&16u32.to_be_bytes());
+    response[8..12].copy_from_slice(&1u32.to_be_bytes());
+    response[12..16].copy_from_slice(&0u32.to_be_bytes());
+    response[16..20].copy_from_slice(&u32::from(client_node).to_be_bytes());
+    response[20..24].copy_from_slice(&u32::from(server_node).to_be_bytes());
+    socket
+        .write_all(&response)
+        .await
+        .expect("write node handshake response");
+}
+
+async fn read_request_frame(socket: &mut TcpStream) -> (usize, Vec<u8>) {
+    let mut header = [0u8; 16];
+    socket.read_exact(&mut header).await.expect("read header");
+    assert_eq!(&header[0..4], b"FINS");
+    let length = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
+    let command = u32::from_be_bytes(header[8..12].try_into().unwrap());
+    let error = u32::from_be_bytes(header[12..16].try_into().unwrap());
+    assert_eq!(command, 2, "expected FINS/TCP frame command");
+    assert_eq!(error, 0, "expected zero FINS/TCP error code on request");
+    assert!(length >= 8, "length must include command and error fields");
+    let mut frame = vec![0u8; length - 8];
+    socket.read_exact(&mut frame).await.expect("read frame");
+    (length, frame)
+}
+
+fn make_driver_with_timeout(
+    addr: SocketAddr,
+    mappings: Vec<TagMapping>,
+    io_timeout_ms: u64,
+) -> (FinsDriver, Arc<TagRegistry>) {
+    let defs: Vec<_> = mappings
+        .iter()
+        .map(|m| {
+            TagDefinition::new(
+                m.tag_id.as_ref(),
+                m.tag_id.as_ref(),
+                "D100",
+                m.data_type.clone(),
+                "plc",
+            )
+        })
+        .collect();
+    let registry = Arc::new(TagRegistry::from_definitions(&defs).expect("registry"));
+    let mut config = FinsConfig::new("plc", addr, 100, mappings);
+    config.io_timeout_ms = io_timeout_ms;
+    (FinsDriver::new(config, registry.clone()), registry)
+}
+
+fn make_driver(addr: SocketAddr, mappings: Vec<TagMapping>) -> (FinsDriver, Arc<TagRegistry>) {
+    make_driver_with_timeout(addr, mappings, 2000)
+}
+
+async fn expect_read_and_respond(socket: &mut TcpStream, data: &[u8]) {
+    let (_length, frame) = read_request_frame(socket).await;
+    assert_eq!(
+        &frame[10..12],
+        &[0x01, 0x01],
+        "expected FINS memory read as first frame after write drain"
+    );
+    let sid = frame[9];
+    let response = fins_response_frame(0xC0, CLIENT_NODE, SERVER_NODE, sid, [0x01, 0x01], 0, data);
+    socket
+        .write_all(&tcp_response(&response))
+        .await
+        .expect("write read response");
+}
+
+/// #feature DRV-FINS, UA-READ
+#[tokio::test]
+async fn read_cycle_uses_16_byte_header_and_correct_d100_encoding() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        perform_node_handshake(&mut socket, CLIENT_NODE, SERVER_NODE).await;
+        let (length, frame) = read_request_frame(&mut socket).await;
+        // FINS header (10) + command (2) + memory read params (6).
+        assert_eq!(length, 8 + 18);
+        assert_eq!(frame.len(), 18);
+        assert_eq!(frame[0], 0x80);
+        assert_eq!(
+            frame[4], SERVER_NODE,
+            "DA1 must be the assigned server node"
+        );
+        assert_eq!(
+            frame[7], CLIENT_NODE,
+            "SA1 must be the assigned client node"
+        );
+        assert_eq!(frame[10..12], [0x01, 0x01]);
+        assert_eq!(frame[12..18], [0x82, 0x00, 0x64, 0x00, 0x00, 0x01]);
+
+        let sid = frame[9];
+        let response_frame = fins_response_frame(
+            0xC0,
+            CLIENT_NODE,
+            SERVER_NODE,
+            sid,
+            [0x01, 0x01],
+            0,
+            &[0xAB, 0xCD],
+        );
+        socket
+            .write_all(&tcp_response(&response_frame))
+            .await
+            .expect("write response");
+    });
+
+    let mapping = TagMapping::new(
+        "tag",
+        0x82,
+        100,
+        0,
+        1,
+        false,
+        WordOrder::ABCD,
+        TagDataType::UInt16,
+    );
+    let (driver, registry) = make_driver(addr, vec![mapping]);
+
+    driver.read_cycle().await.expect("read cycle");
+    server.await.expect("server task");
+
+    let tag = registry.get_tag("tag").expect("tag exists");
+    assert_eq!(*tag.value, TagValue::UInt16(0xABCD));
+    assert_eq!(tag.quality, TagQuality::Good);
+}
+
+/// #feature DRV-FINS, UA-QUALITY
+#[tokio::test]
+async fn failed_read_returns_err_and_marks_unvisited_tags_non_good() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        perform_node_handshake(&mut socket, CLIENT_NODE, SERVER_NODE).await;
+        let (_length, frame) = read_request_frame(&mut socket).await;
+        assert_eq!(frame[4], SERVER_NODE);
+        assert_eq!(frame[7], CLIENT_NODE);
+        let sid = frame[9];
+        // 14-byte FINS error response: header + command + end code 0x1101.
+        let error_frame = fins_response_frame(
+            0xC0,
+            CLIENT_NODE,
+            SERVER_NODE,
+            sid,
+            [0x01, 0x01],
+            0x1101,
+            &[],
+        );
+        socket
+            .write_all(&tcp_response(&error_frame))
+            .await
+            .expect("write error response");
+    });
+
+    let mappings = vec![
+        TagMapping::new(
+            "a",
+            0x82,
+            100,
+            0,
+            1,
+            false,
+            WordOrder::ABCD,
+            TagDataType::UInt16,
+        ),
+        TagMapping::new(
+            "b",
+            0x82,
+            200,
+            0,
+            1,
+            false,
+            WordOrder::ABCD,
+            TagDataType::UInt16,
+        ),
+    ];
+    let (driver, registry) = make_driver(addr, mappings);
+    let now = OffsetDateTime::now_utc();
+    for id in ["a", "b"] {
+        registry
+            .update_tag_value(id, TagValue::UInt16(1), TagQuality::Good, now)
+            .expect("seed good quality");
+    }
+
+    let err = driver.read_cycle().await.expect_err("read cycle must fail");
+    assert!(
+        err.to_string().contains("FINS end code"),
+        "unexpected error: {err}"
+    );
+    server.await.expect("server task");
+
+    for id in ["a", "b"] {
+        let tag = registry.get_tag(id).expect("tag exists");
+        assert_ne!(
+            tag.quality,
+            TagQuality::Good,
+            "tag {id} should not remain Good after failed read"
+        );
+    }
+}
+
+/// #feature DRV-FINS, UA-QUALITY
+#[tokio::test]
+async fn stalled_handshake_returns_bounded_timeout_and_marks_tags_non_good() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (_socket, _) = listener.accept().await.expect("accept");
+        let _ = release_rx.await;
+    });
+
+    let mapping = TagMapping::new(
+        "tag",
+        0x82,
+        100,
+        0,
+        1,
+        false,
+        WordOrder::ABCD,
+        TagDataType::UInt16,
+    );
+    let (driver, registry) = make_driver_with_timeout(addr, vec![mapping], 100);
+    let now = OffsetDateTime::now_utc();
+    registry
+        .update_tag_value("tag", TagValue::UInt16(1), TagQuality::Good, now)
+        .expect("seed good quality");
+
+    let started = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(2), driver.read_cycle())
+        .await
+        .expect("read cycle must not hang on a stalled handshake");
+    let err = result.expect_err("stalled handshake must fail");
+    assert!(
+        err.to_string().contains("Timeout"),
+        "unexpected error: {err}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let _ = release_tx.send(());
+    server.await.expect("server task");
+
+    let tag = registry.get_tag("tag").expect("tag exists");
+    assert_ne!(
+        tag.quality,
+        TagQuality::Good,
+        "tag must not remain Good after a failed connect"
+    );
+}
+
+/// #feature DRV-FINS, UA-WRITE
+#[tokio::test]
+async fn expired_queued_write_emits_no_fins_write_command() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        perform_node_handshake(&mut socket, CLIENT_NODE, SERVER_NODE).await;
+        expect_read_and_respond(&mut socket, &[0x00, 0x01]).await;
+    });
+
+    let mapping = TagMapping::new(
+        "tag",
+        0x82,
+        100,
+        0,
+        1,
+        true,
+        WordOrder::ABCD,
+        TagDataType::UInt16,
+    );
+    let (driver, _registry) = make_driver(addr, vec![mapping]);
+
+    let deadline = Instant::now();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let req = WriteRequest::new("tag", TagValue::UInt16(42))
+        .with_reply(reply_tx)
+        .with_deadline(deadline);
+    driver
+        .write_sender()
+        .send(req)
+        .await
+        .expect("enqueue expired write");
+
+    driver
+        .read_cycle()
+        .await
+        .expect("read cycle should still run");
+    server.await.expect("server task");
+
+    let reply = reply_rx
+        .await
+        .expect("reply channel should receive a result");
+    let msg = reply.expect_err("expired write must return an error");
+    assert!(msg.contains("expired"), "unexpected reply: {msg}");
+}
+
+/// #feature DRV-FINS, UA-WRITE
+#[tokio::test]
+async fn oversized_variable_write_emits_no_fins_write_command() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        perform_node_handshake(&mut socket, CLIENT_NODE, SERVER_NODE).await;
+        expect_read_and_respond(&mut socket, b"AB").await;
+    });
+
+    let mapping = TagMapping::new(
+        "tag",
+        0x82,
+        100,
+        0,
+        1,
+        true,
+        WordOrder::ABCD,
+        TagDataType::String,
+    );
+    let (driver, registry) = make_driver(addr, vec![mapping]);
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let req = WriteRequest::new("tag", TagValue::String("ABCD".to_string())).with_reply(reply_tx);
+    driver
+        .write_sender()
+        .send(req)
+        .await
+        .expect("enqueue oversized write");
+
+    driver
+        .read_cycle()
+        .await
+        .expect("read cycle should still run");
+    server.await.expect("server task");
+
+    let reply = reply_rx
+        .await
+        .expect("reply channel should receive a result");
+    let msg = reply.expect_err("oversized write must return an error");
+    assert!(msg.contains("word_count"), "unexpected reply: {msg}");
+
+    let tag = registry.get_tag("tag").expect("tag exists");
+    assert_eq!(tag.quality, TagQuality::Good);
+}

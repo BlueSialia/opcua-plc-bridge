@@ -131,7 +131,7 @@ pub struct PlcConfig {
     #[serde(default)]
     pub max_backoff_secs: Option<u64>,
 
-    /// IO timeout in milliseconds for Modbus operations (default 2000). Ignored for FINS.
+    /// IO timeout in milliseconds for Modbus and FINS/TCP operations (default 2000).
     #[serde(default)]
     pub io_timeout_ms: Option<u64>,
 }
