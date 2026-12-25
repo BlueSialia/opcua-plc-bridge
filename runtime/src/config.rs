@@ -20,7 +20,7 @@ pub struct RuntimeConfig {
     #[serde(default)]
     pub driver_write_send_timeout_ms: Option<u64>,
 
-    /// Timeout in milliseconds to wait for driver write confirmations.
+    /// End-to-end deadline in milliseconds for transmitting and confirming writes.
     #[serde(default)]
     pub write_confirm_timeout_ms: Option<u64>,
 

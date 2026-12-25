@@ -12,6 +12,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::error::ServerError;
 use core_model::TagValue;
@@ -27,6 +28,14 @@ pub struct WriteRequest {
 
     /// Desired value to write.
     pub value: TagValue,
+
+    /// End-to-end deadline after which the request must not be transmitted.
+    /// `None` lets the runtime apply its configured deadline.
+    pub deadline: Option<Instant>,
+
+    /// Whether the runtime should await and log driver confirmation.
+    /// OPC UA admission itself is always acknowledged without blocking the server loop.
+    pub await_confirmation: bool,
 }
 
 impl fmt::Debug for WriteRequest {
@@ -43,6 +52,8 @@ impl WriteRequest {
         Self {
             tag_id: tag_id.into(),
             value,
+            deadline: None,
+            await_confirmation: true,
         }
     }
 }
@@ -54,8 +65,8 @@ impl WriteRequest {
 /// - Route the write to the correct driver or queue
 /// - Optionally wait for driver confirmation (depending on configured ack mode)
 ///
-/// Errors returned will be translated by the OPC UA adapter into appropriate
-/// OPC UA status codes or diagnostics.
+/// Errors are logged by the asynchronous bridge. Only validation and bounded-queue
+/// admission errors can be returned synchronously to the OPC UA client.
 pub trait WriteHandler: Send + Sync + 'static {
     /// Handle an incoming write request.
     ///

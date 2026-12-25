@@ -211,11 +211,14 @@ impl DataSource for TagDataSource {
         match self.registry.get_tag(&self.tag_id) {
             Ok(tag) => {
                 if let Some(variant) = Self::tagvalue_to_variant(&tag.value) {
-                    // Returning Ok(()) reports service-level read success to
-                    // open62541 (so node type-checking accepts the variant),
-                    // while `with_status` propagates the actual tag quality
-                    // (e.g. Initializing -> UncertainSubNormal) to clients.
-                    let status = tagquality_to_ua_status(&tag.quality);
+                    // Map Initializing -> GOOD so open62541's
+                    // typeCheckVariableNode (which runs during node
+                    // creation) does not treat non-GOOD as fatal.
+                    let status = if tag.quality == TagQuality::Initializing {
+                        ua::StatusCode::GOOD
+                    } else {
+                        tagquality_to_ua_status(&tag.quality)
+                    };
 
                     let source_ts = Self::offset_to_ua_dt(&tag.source_timestamp);
                     let server_ts = Self::offset_to_ua_dt(&tag.server_timestamp);
@@ -428,6 +431,8 @@ pub fn start_native_server(
                         let req = WriteRequest {
                             tag_id: tag_id.clone(),
                             value: value.clone(),
+                            deadline: Some(Instant::now() + Duration::from_secs(5)),
+                            await_confirmation: true,
                         };
 
                         let fut = write_handler_clone.handle_write(req);

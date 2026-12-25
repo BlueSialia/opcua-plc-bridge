@@ -6,7 +6,9 @@
 //! confidence while staying fast and CI-friendly.
 
 use core_model::{TagDataType, TagQuality, TagRegistry, TagValue, WordOrder};
-use driver_modbus::{ModbusConfig, ModbusDriver, ModbusFunction, ModbusMapping, ProtocolDriver};
+use driver_modbus::{
+    ModbusConfig, ModbusDriver, ModbusFunction, ModbusMapping, ProtocolDriver, WriteRequest,
+};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -24,6 +26,7 @@ struct TestModbusServer {
     holding: Arc<RwLock<HashMap<u16, u16>>>,
     input: Arc<RwLock<HashMap<u16, u16>>>,
     coils: Arc<RwLock<HashMap<u16, bool>>>,
+    read_exception: Arc<RwLock<Option<tokio_modbus::ExceptionCode>>>,
 }
 
 impl TestModbusServer {
@@ -32,7 +35,12 @@ impl TestModbusServer {
             holding: Arc::new(RwLock::new(HashMap::new())),
             input: Arc::new(RwLock::new(HashMap::new())),
             coils: Arc::new(RwLock::new(HashMap::new())),
+            read_exception: Arc::new(RwLock::new(None)),
         }
+    }
+
+    async fn fail_reads_with(&self, exception: tokio_modbus::ExceptionCode) {
+        *self.read_exception.write().await = Some(exception);
     }
 
     async fn set_holding(&self, addr: u16, value: u16) {
@@ -62,10 +70,14 @@ impl tokio_modbus::server::Service for TestModbusServer {
         let holding = self.holding.clone();
         let input = self.input.clone();
         let coils = self.coils.clone();
+        let read_exception = self.read_exception.clone();
 
         Box::pin(async move {
             match req {
                 Request::ReadHoldingRegisters(addr, qty) => {
+                    if let Some(exception) = *read_exception.read().await {
+                        return Err(exception);
+                    }
                     let regs = holding.read().await;
                     let values: Vec<u16> = (0..qty)
                         .map(|i| regs.get(&(addr + i)).copied().unwrap_or(0))
@@ -155,6 +167,7 @@ impl TestModbusServer {
             holding: self.holding.clone(),
             input: self.input.clone(),
             coils: self.coils.clone(),
+            read_exception: self.read_exception.clone(),
         }
     }
 }
@@ -357,6 +370,114 @@ async fn write_holding_register_and_read_back() {
 
 /// #feature DRV-MODBUS, UA-WRITE
 #[tokio::test]
+async fn oversized_string_write_does_not_touch_adjacent_register() {
+    let server = TestModbusServer::new();
+    server.set_holding(101, 0xBEEF).await;
+    let (addr, _jh) = spawn_test_server(&server).await;
+
+    let mappings = vec![
+        ModbusMapping::new(
+            "text",
+            100,
+            1,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::String,
+            0,
+            true,
+            WordOrder::ABCD,
+        ),
+        ModbusMapping::new(
+            "canary",
+            101,
+            1,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::UInt16,
+            0,
+            false,
+            WordOrder::ABCD,
+        ),
+    ];
+    let registry = make_registry(&[
+        ("text", TagDataType::String),
+        ("canary", TagDataType::UInt16),
+    ]);
+    let driver = make_driver(addr, 1, mappings, registry);
+
+    let (write_res, read_res) = tokio::join!(
+        driver.submit_write("text", TagValue::String("ABCD".into())),
+        driver.run_read_cycle_impl(),
+    );
+    assert!(write_res.is_err(), "oversized write must be rejected");
+    read_res.expect("read cycle completes without performing the write");
+    assert_eq!(server.holding.read().await.get(&101), Some(&0xBEEF));
+}
+
+/// #feature DRV-MODBUS, UA-WRITE
+#[tokio::test]
+async fn expired_queued_write_does_not_change_register() {
+    let server = TestModbusServer::new();
+    server.set_holding(42, 0xBEEF).await;
+    let (addr, _jh) = spawn_test_server(&server).await;
+    let mapping = ModbusMapping::new(
+        "wtag",
+        42,
+        1,
+        ModbusFunction::HoldingRegisters,
+        TagDataType::UInt16,
+        0,
+        true,
+        WordOrder::ABCD,
+    );
+    let registry = make_registry(&[("wtag", TagDataType::UInt16)]);
+    let driver = make_driver(addr, 1, vec![mapping], registry);
+    let req = WriteRequest::new("wtag", TagValue::UInt16(0xCAFE))
+        .with_deadline(std::time::Instant::now());
+    driver
+        .write_sender()
+        .send(req)
+        .await
+        .expect("enqueue expired write");
+
+    driver
+        .run_read_cycle_impl()
+        .await
+        .expect("read cycle still completes");
+    assert_eq!(server.holding.read().await.get(&42), Some(&0xBEEF));
+}
+
+/// #feature DRV-MODBUS, UA-QUALITY
+#[tokio::test]
+async fn gateway_exception_marks_tags_comm_lost_and_returns_error() {
+    let server = TestModbusServer::new();
+    server.set_holding(0, 42).await;
+    let (addr, _jh) = spawn_test_server(&server).await;
+    let mapping = ModbusMapping::new(
+        "tag",
+        0,
+        1,
+        ModbusFunction::HoldingRegisters,
+        TagDataType::UInt16,
+        0,
+        false,
+        WordOrder::ABCD,
+    );
+    let registry = make_registry(&[("tag", TagDataType::UInt16)]);
+    let driver = make_driver(addr, 1, vec![mapping], registry.clone());
+    driver.run_read_cycle_impl().await.expect("initial read");
+    assert_eq!(registry.get_tag("tag").unwrap().quality, TagQuality::Good);
+
+    server
+        .fail_reads_with(tokio_modbus::ExceptionCode::GatewayTargetDevice)
+        .await;
+    assert!(driver.run_read_cycle_impl().await.is_err());
+    assert_eq!(
+        registry.get_tag("tag").unwrap().quality,
+        TagQuality::CommLost
+    );
+}
+
+/// #feature DRV-MODBUS, UA-WRITE
+#[tokio::test]
 async fn non_writable_tag_rejected() {
     let server = TestModbusServer::new();
     let (addr, _jh) = spawn_test_server(&server).await;
@@ -399,19 +520,20 @@ async fn driver_reconnects_after_server_restart() {
         WordOrder::ABCD,
     );
     let registry = make_registry(&[("rtag", TagDataType::UInt16)]);
-    // Use a short max_backoff so the endless retry loop doesn't hang the test.
-    let mut config = ModbusConfig::new("test-plc", addr, 1, 100, vec![mapping]);
-    config.max_backoff_secs = 1;
+    let config = ModbusConfig::new("test-plc", addr, 1, 100, vec![mapping]);
     let driver = ModbusDriver::new(config, registry.clone());
 
-    // First read fails — nothing is listening. Bounded by timeout to avoid the
-    // driver's infinite connect retry loop.
+    // The driver makes one bounded attempt; reconnect backoff belongs to the runtime.
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         driver.run_read_cycle_impl(),
     )
-    .await;
-    assert!(result.is_err(), "should time out when nothing is listening");
+    .await
+    .expect("connect attempt must return within the I/O deadline");
+    assert!(
+        result.is_err(),
+        "read should fail when nothing is listening"
+    );
 
     // Now start a server on that port.
     let server = TestModbusServer::new();

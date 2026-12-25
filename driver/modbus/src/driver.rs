@@ -445,6 +445,24 @@ impl ModbusDriver {
                                     }
                                 }
                                 let mut ctx = ctx_owned.unwrap();
+                                if req
+                                    .deadline
+                                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                                    || req.reply.as_ref().is_some_and(|reply| reply.is_closed())
+                                {
+                                    debug!(tag = %mapping.tag_id, "Discarding abandoned or expired Modbus write before I/O");
+                                    let mut guard_back = self.client.lock().await;
+                                    *guard_back = Some(ctx);
+                                    drop(guard_back);
+                                    if let Some(reply) = req.reply
+                                        && !reply.is_closed()
+                                    {
+                                        let _ = reply.send(Err(
+                                            "Write expired before transmission".to_string(),
+                                        ));
+                                    }
+                                    continue;
+                                }
 
                                 // Perform the write with timeout
                                 let write_res = time::timeout(
@@ -1059,6 +1077,7 @@ impl ProtocolDriver for ModbusDriver {
                 tag_id: tag_id.to_string(),
                 value,
                 reply: Some(tx),
+                deadline: None,
             };
 
             // Enqueue the request

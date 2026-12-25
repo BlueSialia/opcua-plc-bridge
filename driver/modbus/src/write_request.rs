@@ -16,6 +16,9 @@ pub struct WriteRequest {
 
     /// Optional reply channel for driver-level confirmation.
     pub reply: Option<oneshot::Sender<Result<(), String>>>,
+
+    /// Optional transmission deadline; requests past it are discarded without PLC I/O.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl WriteRequest {
@@ -25,12 +28,19 @@ impl WriteRequest {
             tag_id: tag_id.into(),
             value,
             reply: None,
+            deadline: None,
         }
     }
 
     /// Attach a reply channel to the request and return the modified request.
     pub fn with_reply(mut self, tx: oneshot::Sender<Result<(), String>>) -> Self {
         self.reply = Some(tx);
+        self
+    }
+
+    /// Attach a transmission deadline to the request, returning the modified request.
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 

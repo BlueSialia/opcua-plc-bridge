@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -83,6 +83,8 @@ impl opcua_server::WriteHandler for RuntimeWriteHandler {
     ) -> BoxFuture<'static, Result<(), opcua_server::ServerError>> {
         let tag_id = req.tag_id;
         let value = req.value;
+        let requested_deadline = req.deadline;
+        let await_confirmation = req.await_confirmation;
         let registry = Arc::clone(&self.registry);
         let routing = Arc::clone(&self.routing);
         let confirm_timeout = self.confirm_timeout;
@@ -155,17 +157,34 @@ impl opcua_server::WriteHandler for RuntimeWriteHandler {
                 }
             };
 
-            // Create oneshot for driver-level confirmation and send request with reply channel.
-            let (reply_tx, reply_rx) = oneshot::channel::<Result<(), String>>();
+            // One monotonic deadline covers admission, queueing, transmission, and
+            // confirmation. QueuedAck omits the reply channel so returning early does
+            // not make the driver treat the write as abandoned.
+            let deadline = requested_deadline
+                .unwrap_or_else(|| Instant::now() + driver_send_timeout + confirm_timeout);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(opcua_server::ServerError::Other(
+                    "Write deadline expired before driver enqueue".into(),
+                ));
+            }
+            let send_timeout = driver_send_timeout.min(remaining);
+            let (reply_tx, reply_rx) = if await_confirmation {
+                let (tx, rx) = oneshot::channel::<Result<(), String>>();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
 
             match sender {
                 DriverSender::Fins(tx) => {
                     let drv_req = driver_fins::WriteRequest {
                         tag_id: tag_id.clone(),
                         value: value.clone(),
-                        reply: Some(reply_tx),
+                        reply: reply_tx,
+                        deadline: Some(deadline),
                     };
-                    match time::timeout(driver_send_timeout, tx.send(drv_req)).await {
+                    match time::timeout(send_timeout, tx.send(drv_req)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => {
                             return Err(opcua_server::ServerError::Other(format!(
@@ -184,9 +203,10 @@ impl opcua_server::WriteHandler for RuntimeWriteHandler {
                     let drv_req = driver_modbus::WriteRequest {
                         tag_id: tag_id.clone(),
                         value: value.clone(),
-                        reply: Some(reply_tx),
+                        reply: reply_tx,
+                        deadline: Some(deadline),
                     };
-                    match time::timeout(driver_send_timeout, tx.send(drv_req)).await {
+                    match time::timeout(send_timeout, tx.send(drv_req)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => {
                             return Err(opcua_server::ServerError::Other(format!(
@@ -203,8 +223,19 @@ impl opcua_server::WriteHandler for RuntimeWriteHandler {
                 }
             }
 
-            // Wait for driver-level confirmation with a runtime timeout
-            match time::timeout(confirm_timeout, reply_rx).await {
+            let Some(reply_rx) = reply_rx else {
+                return Ok(());
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(opcua_server::ServerError::Other(
+                    "Write deadline expired before confirmation".into(),
+                ));
+            }
+
+            // Dropping the receiver on timeout also lets either driver discard a
+            // request that is still queued and has not reached the PLC.
+            match time::timeout(confirm_timeout.min(remaining), reply_rx).await {
                 Ok(Ok(Ok(()))) => Ok(()),
                 Ok(Ok(Err(err_msg))) => Err(opcua_server::ServerError::Other(format!(
                     "Driver reported write failure: {}",
@@ -214,10 +245,71 @@ impl opcua_server::WriteHandler for RuntimeWriteHandler {
                     "Write confirmation channel closed".into(),
                 )),
                 Err(_) => Err(opcua_server::ServerError::Other(
-                    "Write confirmation timed out".into(),
+                    "Write confirmation timed out; outcome is indeterminate if transmission started"
+                        .into(),
                 )),
             }
         }
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_model::{TagDataType, TagDefinition};
+    use opcua_server::{WriteHandler, WriteRequest};
+
+    fn registry_with_writable_tag() -> Arc<TagRegistry> {
+        let mut def = TagDefinition::new("tag", "Tag", "D100", TagDataType::UInt16, "plc");
+        def.writable = true;
+        Arc::new(TagRegistry::from_definitions(&[def]).expect("registry"))
+    }
+
+    #[tokio::test]
+    async fn queued_ack_forwards_deadline_without_reply_channel() {
+        let registry = registry_with_writable_tag();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut handler = RuntimeWriteHandler::new(registry, Duration::from_secs(1));
+        handler.add_route_for_fins(Arc::from("tag"), tx);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let req = WriteRequest {
+            tag_id: "tag".into(),
+            value: TagValue::UInt16(42),
+            deadline: Some(deadline),
+            await_confirmation: false,
+        };
+
+        handler.handle_write(req).await.expect("queued write");
+        let forwarded = rx.recv().await.expect("forwarded request");
+        assert_eq!(forwarded.deadline, Some(deadline));
+        assert!(forwarded.reply.is_none());
+    }
+
+    #[tokio::test]
+    async fn confirmation_timeout_abandons_still_queued_write() {
+        let registry = registry_with_writable_tag();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut handler = RuntimeWriteHandler::new(registry, Duration::from_millis(10));
+        handler.add_route_for_modbus(Arc::from("tag"), tx);
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let req = WriteRequest {
+            tag_id: "tag".into(),
+            value: TagValue::UInt16(42),
+            deadline: Some(deadline),
+            await_confirmation: true,
+        };
+
+        let result = handler.handle_write(req).await;
+        assert!(result.is_err(), "unconfirmed write must time out");
+        let forwarded = rx.recv().await.expect("forwarded request");
+        assert_eq!(forwarded.deadline, Some(deadline));
+        assert!(
+            forwarded
+                .reply
+                .as_ref()
+                .is_some_and(|reply| reply.is_closed()),
+            "timing out must close the driver's cancellation signal"
+        );
     }
 }
