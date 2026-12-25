@@ -174,6 +174,8 @@ fn build_opcua_config(
     write_mode: opcua_server::WriteMode,
     security_mode: SecurityMode,
     security_policy: SecurityPolicy,
+    write_confirm_timeout_ms: u64,
+    write_queue_capacity: usize,
 ) -> OpcUaConfig {
     OpcUaConfig {
         bind_addr: opcua_cfg.bind_addr.clone(),
@@ -186,6 +188,8 @@ fn build_opcua_config(
         max_sessions: opcua_cfg.max_sessions,
         max_subscriptions: opcua_cfg.max_subscriptions,
         write_mode,
+        write_confirm_timeout_ms,
+        write_queue_capacity,
         security_mode,
         security_policy,
         certificates: CertificateConfig {
@@ -234,6 +238,7 @@ async fn main() -> Result<()> {
     let drv_write_send_timeout = Duration::from_millis(drv_write_send_timeout_ms);
     let write_confirm_timeout_ms = cfg.write_confirm_timeout_ms.unwrap_or(5000);
     let write_confirm_timeout = Duration::from_millis(write_confirm_timeout_ms);
+    let write_queue_capacity = cfg.write_queue_capacity.unwrap_or(64);
 
     let mut write_handler = RuntimeWriteHandler::new(registry.clone(), write_confirm_timeout)
         .with_driver_send_timeout(drv_write_send_timeout);
@@ -308,24 +313,19 @@ async fn main() -> Result<()> {
     if security_mode == SecurityMode::None && security_policy == SecurityPolicy::None {
         warn!(
             "OPC UA server starting with NO SECURITY (anonymous={}). \
-             This is acceptable for local development or air-gapped networks. \
-             For production, set security_mode and security_policy in the config.",
+             Only None/None is currently supported; use network isolation or an external security boundary.",
             opcua_cfg.anonymous_enabled
         );
     }
 
-    if security_mode != SecurityMode::None
-        && (opcua_cfg.server_certificate_path.is_none()
-            || opcua_cfg.server_private_key_path.is_none())
-    {
-        return Err(anyhow!(
-            "Security mode {:?} requires server_certificate_path and server_private_key_path to be set",
-            security_mode
-        ));
-    }
-
-    let opcua_cfg_internal =
-        build_opcua_config(&opcua_cfg, write_mode, security_mode, security_policy);
+    let opcua_cfg_internal = build_opcua_config(
+        &opcua_cfg,
+        write_mode,
+        security_mode,
+        security_policy,
+        write_confirm_timeout_ms,
+        write_queue_capacity,
+    );
 
     opcua_cfg_internal
         .validate()

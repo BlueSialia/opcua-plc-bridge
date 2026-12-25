@@ -22,8 +22,9 @@ pub enum WriteMode {
     /// deployment choice, not an accidental default — use only when write
     /// latency is more critical than end-to-end confirmation.
     QueuedAck,
-    /// Wait for a backend/driver confirmation before acknowledging the OPC UA client.
-    /// This is the safer default for production.
+    /// Await backend/driver confirmation asynchronously for diagnostics.
+    /// The OPC UA client is acknowledged after bounded queue admission so a slow PLC
+    /// cannot stall unrelated server operations.
     #[default]
     ConfirmedAck,
 }
@@ -90,8 +91,16 @@ pub struct CertificateConfig {
     pub min_key_length: u32,
 }
 
-fn default_min_key_length() -> u32 {
+pub(crate) fn default_min_key_length() -> u32 {
     2048
+}
+
+fn default_write_confirm_timeout_ms() -> u64 {
+    5000
+}
+
+fn default_write_queue_capacity() -> usize {
+    64
 }
 
 impl Default for CertificateConfig {
@@ -143,11 +152,26 @@ pub struct OpcUaConfig {
     /// Maximum concurrent subscriptions allowed by the server.
     pub max_subscriptions: u32,
 
-    /// Write acknowledgement mode (queued vs confirmed).
+    /// Write acknowledgement mode (queued vs asynchronously confirmed).
     #[serde(default)]
     pub write_mode: WriteMode,
 
+    /// End-to-end deadline for transmitting and confirming a queued write.
+    #[serde(default = "default_write_confirm_timeout_ms")]
+    pub write_confirm_timeout_ms: u64,
+
+    /// Maximum number of writes waiting for the asynchronous runtime bridge.
+    #[serde(default = "default_write_queue_capacity")]
+    pub write_queue_capacity: usize,
+
     /// Security mode for the endpoint (None, Sign, SignAndEncrypt).
+    ///
+    /// Currently only `SecurityMode::None` with `SecurityPolicy::None` can be started:
+    /// the safe open62541 `ServerBuilder` cannot filter out plaintext `None` endpoints
+    /// from `default_with_security_policies`, while `default_with_secure_security_policies`
+    /// omits `SecurityPolicy#None` entirely, preventing open62541 clients from opening their
+    /// initial `#None` discovery channel. Secure modes therefore fail validation closed
+    /// rather than expose plaintext or advertise an unusable secure endpoint.
     #[serde(default)]
     pub security_mode: SecurityMode,
 
@@ -174,6 +198,8 @@ impl OpcUaConfig {
             max_sessions: 100,
             max_subscriptions: 1000,
             write_mode: WriteMode::ConfirmedAck,
+            write_confirm_timeout_ms: default_write_confirm_timeout_ms(),
+            write_queue_capacity: default_write_queue_capacity(),
             security_mode: SecurityMode::None,
             security_policy: SecurityPolicy::None,
             certificates: CertificateConfig::default(),
@@ -219,6 +245,71 @@ impl OpcUaConfig {
         }
         // Validate socket address parsing
         let _ = self.bind_socket_addr()?;
+
+        // Certificate settings cannot be applied through the safe open62541
+        // ServerBuilder; fail closed rather than silently ignoring them.
+        if self.certificates.server_certificate_path.is_some()
+            || self.certificates.server_private_key_path.is_some()
+        {
+            return Err(ConfigError::Other(
+                "server certificate/key paths are unsupported while secure modes are unavailable; refusing to ignore configured credentials"
+                    .into(),
+            ));
+        }
+        if self.certificates.trust_store_dir.is_some() {
+            return Err(ConfigError::Other(
+                "trust_store_dir is not supported by the safe open62541 server builder; refusing to ignore configured trust store"
+                    .into(),
+            ));
+        }
+        if self.certificates.reject_store_dir.is_some() {
+            return Err(ConfigError::Other(
+                "reject_store_dir is not supported by the safe open62541 server builder; refusing to ignore configured reject store"
+                    .into(),
+            ));
+        }
+        if self.certificates.min_key_length != default_min_key_length() {
+            return Err(ConfigError::Other(format!(
+                "custom min_key_length ({}) is not supported by the safe open62541 server builder; only the default {} is supported",
+                self.certificates.min_key_length,
+                default_min_key_length()
+            )));
+        }
+
+        if self.write_confirm_timeout_ms == 0 {
+            return Err(ConfigError::Other(
+                "write_confirm_timeout_ms must be greater than zero".into(),
+            ));
+        }
+        if self.write_queue_capacity == 0 {
+            return Err(ConfigError::Other(
+                "write_queue_capacity must be greater than zero".into(),
+            ));
+        }
+
+        match (self.security_mode, &self.security_policy) {
+            (SecurityMode::None, SecurityPolicy::None) => {}
+            (SecurityMode::Sign | SecurityMode::SignAndEncrypt, _) => {
+                return Err(ConfigError::Other(
+                    "secure OPC UA modes are not supported by this server builder; refusing to start with an unenforceable security configuration"
+                        .into(),
+                ));
+            }
+            (_, SecurityPolicy::Basic128Rsa15 | SecurityPolicy::Basic256) => {
+                return Err(ConfigError::Other(format!(
+                    "security_policy {} is deprecated/insecure and unsupported; refusing to start",
+                    self.security_policy.uri()
+                )));
+            }
+            (mode, policy) => {
+                return Err(ConfigError::Other(format!(
+                    "unsupported security mode/policy combination {:?} / {}",
+                    mode,
+                    policy.uri()
+                )));
+            }
+        }
+
         Ok(())
     }
 }
@@ -276,6 +367,60 @@ mod tests {
             ConfigError::MissingField(ref s) if s == "application_uri" => {}
             other => panic!("unexpected error: {:?}", other),
         }
+    }
+
+    #[test]
+    fn custom_certificate_trust_and_key_settings_rejected() {
+        let mut cfg = OpcUaConfig::default_local();
+        cfg.certificates.trust_store_dir = Some("/tmp/trust".into());
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = OpcUaConfig::default_local();
+        cfg.certificates.reject_store_dir = Some("/tmp/reject".into());
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = OpcUaConfig::default_local();
+        cfg.certificates.min_key_length = 1024;
+        assert!(cfg.validate().is_err());
+
+        cfg.certificates.min_key_length = 2048;
+        assert!(cfg.validate().is_ok());
+
+        let mut cfg = OpcUaConfig::default_local();
+        cfg.certificates.server_certificate_path = Some("/tmp/cert.der".into());
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = OpcUaConfig::default_local();
+        cfg.certificates.server_private_key_path = Some("/tmp/key.der".into());
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn inconsistent_and_unsupported_security_configs_rejected() {
+        let mut cfg = OpcUaConfig::default_local();
+        cfg.security_mode = SecurityMode::None;
+        cfg.security_policy = SecurityPolicy::Basic256Sha256;
+        assert!(cfg.validate().is_err());
+
+        cfg.security_mode = SecurityMode::SignAndEncrypt;
+        cfg.security_policy = SecurityPolicy::None;
+        assert!(cfg.validate().is_err());
+
+        cfg.security_policy = SecurityPolicy::Basic128Rsa15;
+        assert!(cfg.validate().is_err());
+
+        cfg.security_policy = SecurityPolicy::Basic256;
+        assert!(cfg.validate().is_err());
+
+        cfg.security_policy = SecurityPolicy::Basic256Sha256;
+        assert!(cfg.validate().is_err());
+
+        cfg.security_mode = SecurityMode::Sign;
+        assert!(cfg.validate().is_err());
+
+        cfg.security_mode = SecurityMode::None;
+        cfg.security_policy = SecurityPolicy::None;
+        assert!(cfg.validate().is_ok());
     }
 
     /// Verify that every `SecurityPolicy` variant maps to the correct well-known

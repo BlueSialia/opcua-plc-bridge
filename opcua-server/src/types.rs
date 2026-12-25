@@ -99,6 +99,12 @@ impl Server {
                 "username/password authentication disabled in config".into(),
             ));
         }
+        if self.cfg.username_password_enabled && login_cb.is_none() {
+            return Err(ServerError::Config(
+                "username_password_enabled is true but no login callback was provided; start with start_with_login_cb or disable username_password_enabled"
+                    .into(),
+            ));
+        }
 
         let cfg_owned: OpcUaConfig = (*self.cfg).clone();
         crate::native::start_native_server(

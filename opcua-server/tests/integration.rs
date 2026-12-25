@@ -1,162 +1,323 @@
 //! Integration tests for the `opcua-server` crate.
 //!
-//! These tests exercise the public API — server builder construction, security
-//! policy wiring, and encrypted client↔server communication — without access to
-//! `pub(crate)` internals.
-//!
-//! Unit tests that depend on internal types (e.g. `BridgeWrite`, `TagDataSource`)
-//! live in `src/native.rs` as inline `#[cfg(test)]` modules.
+//! These tests exercise the public `opcua_server::Server` facade — lifecycle,
+//! endpoint security policies, access control, and tag quality mapping — without
+//! access to `pub(crate)` internals or building standalone open62541 servers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use opcua_server::SecurityPolicy;
-use open62541::ua;
+use core_model::{TagDataType, TagDefinition, TagQuality, TagRegistry, TagValue};
+use opcua_server::{
+    OpcUaConfig, SecurityMode, SecurityPolicy, Server, ServerError, ServerHandle, WriteHandler,
+};
+use open62541::{ClientBuilder, ua};
+use time::OffsetDateTime;
 
-/// Build an OPC UA server with security policies enabled using a
-/// programmatically-generated self-signed certificate. This verifies
-/// the end-to-end pipeline: certificate generation (`create_certificate`),
-/// builder construction with `default_with_security_policies`, and a
-/// functional `Server` object.
-/// #feature UA-SEC-POLICIES, UA-SEC-ENCRYPT, UA-SEC-SIGN, UA-SECURE-CONV
-#[test]
-fn server_builder_accepts_security_policies() {
-    let subject = ua::Array::from_slice(&[
-        ua::String::new("C=DE").unwrap(),
-        ua::String::new("O=TestOrg").unwrap(),
-        ua::String::new("CN=TestServer@localhost").unwrap(),
-    ]);
-    let subject_alt_name = ua::Array::from_slice(&[
-        ua::String::new("DNS:localhost").unwrap(),
-        ua::String::new("URI:urn:test:opcua:server").unwrap(),
-    ]);
-
-    let (certificate, private_key) = open62541::create_certificate(
-        &subject,
-        &subject_alt_name,
-        &ua::CertificateFormat::PEM,
-        None,
-    )
-    .expect("create_certificate should succeed");
-
-    let builder =
-        open62541::ServerBuilder::default_with_security_policies(4841, &certificate, &private_key)
-            .expect("default_with_security_policies should succeed");
-
-    let builder = builder
-        .server_urls(&["opc.tcp://127.0.0.1:4841"])
-        .accept_all();
-
-    let (server, _runner) = builder.build();
-
-    // The server should be functional: we can add a namespace.
-    let ns = server.add_namespace("urn:test:security:ns");
-    assert!(ns >= 2, "namespace index {ns} should be at least 2");
+fn free_local_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .expect("local addr")
+        .port()
 }
 
-/// End-to-end encrypted channel test: starts a server with SignAndEncrypt
-/// security using a self-signed certificate, connects an OPC UA client
-/// over the encrypted channel, reads a variable node, and verifies the
-/// returned value matches what the server published.
-/// #feature UA-SECURE-CONV, UA-SEC-ENCRYPT, UA-SEC-SIGN, UA-SEC-POLICIES
-#[tokio::test(flavor = "multi_thread")]
-async fn encrypted_client_reads_from_server() {
-    // OPC UA NS0 node ID constants (from the OPC UA specification).
-    const NS0_OBJECTSFOLDER: u32 = 85;
-    const NS0_ORGANIZES: u32 = 35;
-    const NS0_BASEDATAVARIABLETYPE: u32 = 63;
-    const NS0_UINT16: u32 = 5;
+fn make_registry(tag_id: &str, writable: bool) -> Arc<TagRegistry> {
+    let mut def = TagDefinition::new(tag_id, "TestTag", "D100", TagDataType::UInt16, "PLC1");
+    def.writable = writable;
+    Arc::new(TagRegistry::from_definitions(&[def]).expect("build registry"))
+}
 
-    // Generate a self-signed certificate (DER format to exercise that path).
-    let subject = ua::Array::from_slice(&[
-        ua::String::new("C=DE").unwrap(),
-        ua::String::new("O=E2ETest").unwrap(),
-        ua::String::new("CN=E2EServer@localhost").unwrap(),
-    ]);
-    let subject_alt_name = ua::Array::from_slice(&[
-        ua::String::new("DNS:localhost").unwrap(),
-        ua::String::new("URI:urn:e2e:secure:server").unwrap(),
-    ]);
-    let (certificate, private_key) = open62541::create_certificate(
-        &subject,
-        &subject_alt_name,
-        &ua::CertificateFormat::DER,
-        None,
-    )
-    .expect("create_certificate should succeed");
+fn ok_write_handler() -> Arc<dyn WriteHandler> {
+    Arc::new(|_req| async { Ok(()) })
+}
 
-    // Use a non-default port to avoid conflicts with other tests.
-    let port = 4846u16;
-    let endpoint = format!("opc.tcp://127.0.0.1:{}", port);
+fn base_config() -> OpcUaConfig {
+    let mut cfg = OpcUaConfig::default_local();
+    cfg.bind_addr = "127.0.0.1".into();
+    cfg.port = free_local_port();
+    cfg
+}
 
-    // Build server with security policies enabled.
-    let (server, runner) =
-        open62541::ServerBuilder::default_with_security_policies(port, &certificate, &private_key)
-            .expect("default_with_security_policies should succeed")
-            .server_urls(&[endpoint.as_str()])
-            .accept_all()
-            .build();
+fn wait_tcp_ready(endpoint: &str) {
+    let port: u16 = endpoint
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .expect("endpoint port");
+    let target = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    for _ in 0..60 {
+        if std::net::TcpStream::connect_timeout(&target, Duration::from_millis(200)).is_ok() {
+            std::thread::sleep(Duration::from_millis(50));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("server TCP port did not become ready for {endpoint}");
+}
 
-    // Add a namespace and a variable node holding a known value.
-    let ns = server.add_namespace("urn:e2e:secure");
-    let node_id = server
-        .add_variable_node(open62541::VariableNode {
-            requested_new_node_id: Some(ua::NodeId::string(ns, "test.var")),
-            parent_node_id: ua::NodeId::ns0(NS0_OBJECTSFOLDER),
-            reference_type_id: ua::NodeId::ns0(NS0_ORGANIZES),
-            browse_name: ua::QualifiedName::new(ns, "E2ETestVar"),
-            type_definition: ua::NodeId::ns0(NS0_BASEDATAVARIABLETYPE),
-            attributes: ua::VariableAttributes::default()
-                .with_data_type(&ua::NodeId::ns0(NS0_UINT16))
-                .with_access_level(&ua::AccessLevelType::NONE.with_current_read(true)),
+async fn tag_node_id(
+    client: &open62541::AsyncClient,
+    namespace_uri: &str,
+    string_id: &str,
+) -> ua::NodeId {
+    let namespaces = client
+        .read_value(&ua::NodeId::ns0(2255))
+        .await
+        .expect("read NamespaceArray")
+        .value()
+        .expect("NamespaceArray value")
+        .to_array::<ua::String>()
+        .expect("NamespaceArray is string array");
+    let index = namespaces
+        .iter()
+        .position(|uri| uri.as_str() == Some(namespace_uri))
+        .expect("namespace URI registered");
+    ua::NodeId::string(u16::try_from(index).expect("ns index fits u16"), string_id)
+}
+
+async fn connect_retry(
+    connect_fn: impl Fn() -> open62541::Result<open62541::Client> + Send + Sync + 'static,
+    endpoint: &str,
+) -> open62541::Client {
+    let connect_fn: Arc<dyn Fn() -> open62541::Result<open62541::Client> + Send + Sync> =
+        Arc::new(connect_fn);
+    let mut last_err = None;
+    for _ in 0..60 {
+        let cf = Arc::clone(&connect_fn);
+        let attempt = tokio::task::spawn_blocking(move || cf()).await;
+        match attempt {
+            Ok(Ok(client)) => return client,
+            Ok(Err(e)) => last_err = Some(e),
+            Err(join_err) => panic!("connect task panicked: {join_err}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("client failed to connect to {endpoint} within timeout: {last_err:?}");
+}
+
+async fn stop_server(handle: ServerHandle) {
+    handle.shutdown().expect("shutdown signal");
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("server stopped within timeout")
+        .expect("server exited cleanly");
+}
+
+async fn run_test_with_handles<F: std::future::Future<Output = ()>>(
+    handles: Vec<ServerHandle>,
+    body: F,
+) {
+    let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(body)).await;
+    for handle in handles {
+        stop_server(handle).await;
+    }
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+
+/// Secure configurations must fail closed until exact endpoint and trust-store
+/// enforcement is implemented; startup must never fall back to plaintext or accept-all.
+/// #feature UA-SEC-POLICIES, UA-SECURE-CONV, UA-SEC-SIGN, UA-SEC-ENCRYPT
+#[test]
+fn secure_server_configuration_fails_closed() {
+    for mode in [SecurityMode::SignAndEncrypt, SecurityMode::Sign] {
+        let mut cfg = base_config();
+        cfg.security_mode = mode;
+        cfg.security_policy = SecurityPolicy::Basic256Sha256;
+        let server = Server::new(
+            Arc::new(cfg),
+            make_registry("ns=2;s=secure.tag", false),
+            ok_write_handler(),
+        );
+        assert!(
+            matches!(server.start(), Err(ServerError::Config(_))),
+            "{mode:?} must be rejected instead of exposing unenforceable endpoints"
+        );
+    }
+}
+
+/// `Server::start()` (no login callback, as used by runtime) must still apply
+/// `anonymous_enabled = false` and reject anonymous sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anonymous_disabled_without_login_callback_rejects_anonymous() {
+    let mut cfg = base_config();
+    cfg.anonymous_enabled = false;
+    cfg.username_password_enabled = false;
+    let endpoint = cfg.endpoint_url();
+
+    let server = Server::new(
+        Arc::new(cfg),
+        make_registry("ns=2;s=t", false),
+        ok_write_handler(),
+    );
+    let handle = server.start().expect("server with anonymous=false starts");
+    run_test_with_handles(vec![handle], async {
+        let url_for_anon = endpoint.clone();
+        let anon_result = tokio::task::spawn_blocking(move || {
+            // Wait until the TCP listener is accepting connections before testing
+            // an anonymous session, so the error comes from session activation.
+            wait_tcp_ready(&url_for_anon);
+            ClientBuilder::default()
+                .timeout(Duration::from_secs(3))
+                .connect(&url_for_anon)
         })
-        .expect("add variable node");
-    server
-        .write_value(&node_id, &ua::Variant::scalar(ua::UInt16::new(4660)))
-        .expect("write initial value");
+        .await
+        .expect("anon connect task");
 
-    // Start the server runner in a background thread.
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let sf = shutdown_flag.clone();
-    let server_thread = std::thread::spawn(move || {
-        let _ = runner.run_until_cancelled(move || sf.load(Ordering::Relaxed));
+        match anon_result {
+            Ok(client) => {
+                client.disconnect();
+                panic!("anonymous client connected despite anonymous_enabled=false");
+            }
+            Err(err) => assert!(
+                err.status_code().is_bad() || err.status_code().is_uncertain(),
+                "anonymous rejection must carry a non-Good status code: {err}"
+            ),
+        }
+
+        // Positive control: with anonymous_enabled = true an anonymous client connects.
+        let mut open_cfg = base_config();
+        open_cfg.anonymous_enabled = true;
+        let open_endpoint = open_cfg.endpoint_url();
+        let open_server = Server::new(
+            Arc::new(open_cfg),
+            make_registry("ns=2;s=t", false),
+            ok_write_handler(),
+        );
+        let open_handle = open_server.start().expect("start anonymous-allowed server");
+        let open_client_ep = open_endpoint.clone();
+        let open_client = connect_retry(
+            move || ClientBuilder::default().connect(&open_client_ep),
+            &open_endpoint,
+        )
+        .await;
+        open_client.disconnect();
+        stop_server(open_handle).await;
+    })
+    .await;
+}
+
+/// `start_with_login_cb` must pass `anonymous_enabled` through to the access
+/// control plugin rather than defaulting to allow-anonymous.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_callback_honors_anonymous_enabled_flag() {
+    let mut cfg = base_config();
+    cfg.anonymous_enabled = false;
+    cfg.username_password_enabled = true;
+    let endpoint = cfg.endpoint_url();
+
+    let login_cb: opcua_server::LoginCallback = Arc::new(|username, password| {
+        if username.as_str() == Some("operator") && password.as_bytes() == Some(b"secret-pw") {
+            ua::StatusCode::GOOD
+        } else {
+            ua::StatusCode::BADUSERACCESSDENIED
+        }
     });
 
-    // Give the server a moment to bind and start listening.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    // Connect an encrypted client and read the node.
-    let client = open62541::ClientBuilder::default_encryption(&certificate, &private_key)
-        .expect("client default_encryption should succeed")
-        .accept_all()
-        .security_mode(ua::MessageSecurityMode::SIGNANDENCRYPT)
-        .security_policy_uri(ua::String::new(SecurityPolicy::Basic256Sha256.uri()).unwrap())
-        .connect(&endpoint)
-        .expect("encrypted client connect should succeed");
-
-    let async_client = client.into_async();
-
-    let data_value = async_client
-        .read_value(&node_id)
-        .await
-        .expect("read over encrypted channel should succeed");
-
-    let scalar: ua::UInt16 = data_value
-        .value()
-        .expect("DataValue should contain a variant")
-        .to_scalar()
-        .expect("variant should be UInt16");
-    assert_eq!(
-        scalar.value(),
-        4660,
-        "encrypted read should return the correct value (0x1234)"
+    let server = Server::new(
+        Arc::new(cfg),
+        make_registry("ns=2;s=t", false),
+        ok_write_handler(),
     );
+    let handle = server
+        .start_with_login_cb(Some(login_cb.clone()))
+        .expect("start with login callback");
+    run_test_with_handles(vec![handle], async {
+        let anon_ep = endpoint.clone();
+        let anon_login = tokio::task::spawn_blocking(move || {
+            wait_tcp_ready(&anon_ep);
+            ClientBuilder::default().connect(&anon_ep)
+        })
+        .await
+        .expect("anon login task");
+        if let Ok(client) = anon_login {
+            client.disconnect();
+            panic!("anonymous login must be rejected when anonymous_enabled=false");
+        }
+    })
+    .await;
 
-    // Clean shutdown: disconnect the client first to join its background
-    // thread gracefully, avoiding a block_in_place panic during Drop.
-    async_client.disconnect().await;
+    // Positive control with the same callback and anonymous_enabled = true.
+    let mut open_cfg = base_config();
+    open_cfg.anonymous_enabled = true;
+    open_cfg.username_password_enabled = true;
+    let open_endpoint = open_cfg.endpoint_url();
+    let open_server = Server::new(
+        Arc::new(open_cfg),
+        make_registry("ns=2;s=t", false),
+        ok_write_handler(),
+    );
+    let open_handle = open_server
+        .start_with_login_cb(Some(login_cb))
+        .expect("start open server with login callback");
+    run_test_with_handles(vec![open_handle], async {
+        let open_ep = open_endpoint.clone();
+        let open_client = connect_retry(
+            move || ClientBuilder::default().connect(&open_ep),
+            &open_endpoint,
+        )
+        .await;
+        open_client.disconnect();
+    })
+    .await;
+}
 
-    shutdown_flag.store(true, Ordering::Relaxed);
-    server_thread.join().ok();
+/// Unsupported trust-store / key-length settings, contradictory mode/policy
+/// combinations, and missing login callbacks must fail startup explicitly.
+#[test]
+fn unsupported_security_settings_fail_startup() {
+    let base_server = |cfg: OpcUaConfig| {
+        Server::new(
+            Arc::new(cfg),
+            make_registry("ns=2;s=t", false),
+            ok_write_handler(),
+        )
+    };
+
+    let mut cfg = base_config();
+    cfg.username_password_enabled = true;
+    assert!(matches!(
+        base_server(cfg).start(),
+        Err(ServerError::Config(_))
+    ));
+
+    let mut cfg = base_config();
+    cfg.certificates.trust_store_dir = Some("/tmp/trust".into());
+    assert!(matches!(
+        base_server(cfg).start(),
+        Err(ServerError::Config(_))
+    ));
+
+    let mut cfg = base_config();
+    cfg.certificates.reject_store_dir = Some("/tmp/reject".into());
+    assert!(matches!(
+        base_server(cfg).start(),
+        Err(ServerError::Config(_))
+    ));
+
+    let mut cfg = base_config();
+    cfg.certificates.min_key_length = 4096;
+    assert!(matches!(
+        base_server(cfg).start(),
+        Err(ServerError::Config(_))
+    ));
+
+    let mut cfg = base_config();
+    cfg.security_mode = SecurityMode::SignAndEncrypt;
+    cfg.security_policy = SecurityPolicy::None;
+    assert!(matches!(
+        base_server(cfg).start(),
+        Err(ServerError::Config(_))
+    ));
+
+    let mut cfg = base_config();
+    cfg.security_mode = SecurityMode::None;
+    cfg.security_policy = SecurityPolicy::Basic256Sha256;
+    assert!(matches!(
+        base_server(cfg).start(),
+        Err(ServerError::Config(_))
+    ));
 }

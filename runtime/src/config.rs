@@ -23,6 +23,10 @@ pub struct RuntimeConfig {
     /// Timeout in milliseconds to wait for driver write confirmations.
     #[serde(default)]
     pub write_confirm_timeout_ms: Option<u64>,
+
+    /// Maximum number of writes waiting for the asynchronous OPC UA bridge.
+    #[serde(default)]
+    pub write_queue_capacity: Option<usize>,
 }
 
 /// OPC UA configuration.

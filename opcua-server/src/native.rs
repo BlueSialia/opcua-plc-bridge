@@ -2,10 +2,13 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use open62541::ua;
-use open62541::{DataSource, DataSourceReadContext, DataSourceResult, DataSourceWriteContext};
+use open62541::{
+    DataSource, DataSourceReadContext, DataSourceResult, DataSourceWriteContext,
+    DefaultAccessControl, DefaultAccessControlWithLoginCallback,
+};
 use open62541::{ObjectNode, VariableNode};
 
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -341,88 +344,53 @@ pub fn start_native_server(
     write_handler: WriteHandlerArc,
     login_cb: Option<crate::LoginCallback>,
 ) -> Result<crate::types::ServerHandle, ServerError> {
-    // Determine the endpoint URL before constructing the builder.
+    cfg.validate()
+        .map_err(|e| ServerError::Config(e.to_string()))?;
+
+    if login_cb.is_some() && !cfg.username_password_enabled {
+        return Err(ServerError::Config(
+            "username/password authentication disabled in config".into(),
+        ));
+    }
+    if cfg.username_password_enabled && login_cb.is_none() {
+        return Err(ServerError::Config(
+            "username_password_enabled is true but no login callback was provided; refusing to start"
+                .into(),
+        ));
+    }
+
+    // Determine the endpoint URL before constructing the builder. Validation rejects
+    // every secure mode rather than silently exposing endpoints that were not requested.
     let endpoint = format!("opc.tcp://{}:{}", cfg.bind_addr, cfg.port);
-
-    // Build ServerBuilder with or without security policies.
-    let mut builder = if cfg.security_mode != crate::config::SecurityMode::None {
-        // Security enabled: load certificate and private key from disk.
-        let cert_path = cfg
-            .certificates
-            .server_certificate_path
-            .as_deref()
-            .ok_or_else(|| {
-                ServerError::Config(
-                    "server_certificate_path is required when security_mode is not None".into(),
-                )
-            })?;
-        let key_path = cfg
-            .certificates
-            .server_private_key_path
-            .as_deref()
-            .ok_or_else(|| {
-                ServerError::Config(
-                    "server_private_key_path is required when security_mode is not None".into(),
-                )
-            })?;
-
-        let cert_bytes = std::fs::read(cert_path).map_err(|e| {
-            ServerError::Config(format!("Failed to read certificate '{}': {}", cert_path, e))
-        })?;
-        let key_bytes = std::fs::read(key_path).map_err(|e| {
-            ServerError::Config(format!("Failed to read private key '{}': {}", key_path, e))
-        })?;
-
-        let certificate = open62541::Certificate::from_bytes(&cert_bytes);
-        let private_key = open62541::PrivateKey::from_bytes(&key_bytes);
-
-        let mut b = open62541::ServerBuilder::default_with_security_policies(
-            cfg.port,
-            &certificate,
-            &private_key,
-        )
-        .map_err(|e| {
-            ServerError::Backend(format!("Failed to initialize security policies: {}", e))
-        })?;
-
-        if cfg.certificates.trust_store_dir.is_none() {
-            b = b.accept_all();
-        }
-
-        let policy_uri = cfg.security_policy.uri();
-        info!(
-            "OPC UA security enabled: mode={:?}, policy={}, server-cert={}, trust-store={}",
-            cfg.security_mode,
-            policy_uri,
-            cert_path,
-            cfg.certificates
-                .trust_store_dir
-                .as_deref()
-                .unwrap_or("none (accept-all)"),
-        );
-
-        b
-    } else {
-        open62541::ServerBuilder::default()
-    };
+    let write_timeout = Duration::from_millis(cfg.write_confirm_timeout_ms);
+    let mut builder = open62541::ServerBuilder::default();
 
     // Set the server endpoint URL from configuration.
     builder = builder.server_urls(&[endpoint.as_str()]);
 
-    // Configure access control: username/password callback or anonymous-only.
+    // Always apply configured anonymous access, with or without a login callback.
     if let Some(cb) = login_cb {
-        if !cfg.username_password_enabled {
-            return Err(ServerError::Config(
-                "username/password authentication disabled in config".into(),
-            ));
-        }
-        let access = open62541::DefaultAccessControlWithLoginCallback::new(
+        let access = DefaultAccessControlWithLoginCallback::new(
             cfg.anonymous_enabled,
             move |username: &ua::String, password: &ua::ByteString| -> ua::StatusCode {
-                (cb)(username, password)
+                // open62541 routes anonymous tokens through the same callback with
+                // null credentials. Keep anonymous policy independent of user login.
+                if cfg.anonymous_enabled
+                    && username.as_str().is_none()
+                    && password.as_bytes().is_none()
+                {
+                    ua::StatusCode::GOOD
+                } else {
+                    (cb)(username, password)
+                }
             },
         );
 
+        builder = builder
+            .access_control(access)
+            .map_err(|e| ServerError::Backend(format!("Failed to apply access control: {}", e)))?;
+    } else {
+        let access = DefaultAccessControl::new(cfg.anonymous_enabled, &[]);
         builder = builder
             .access_control(access)
             .map_err(|e| ServerError::Backend(format!("Failed to apply access control: {}", e)))?;
