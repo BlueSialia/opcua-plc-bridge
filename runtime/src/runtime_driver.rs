@@ -162,6 +162,10 @@ impl RuntimeDriver {
                             Err(e) => {
                                 error!(driver=%name, error = ?e, "read_cycle failed");
 
+                                // Mark every tag belonging to this PLC as CommLost, including
+                                // tags not touched by this cycle.
+                                Self::mark_all_tags_comm_lost(&name, &registry);
+
                                 // Emit health event with failure (if requested); normalize detail to object
                                 if let Some(tx) = &health_tx {
                                     let mut map = serde_json::Map::new();
@@ -215,6 +219,23 @@ impl RuntimeDriver {
             }
         } else {
             debug!(driver=%self.name, "poller was not running");
+        }
+    }
+
+    /// Mark every tag belonging to `plc_name` as `TagQuality::CommLost`.
+    fn mark_all_tags_comm_lost(plc_name: &str, registry: &TagRegistry) {
+        for def in registry.all_definitions_sorted() {
+            if def.plc_name.as_ref() != plc_name {
+                continue;
+            }
+            if let Err(e) = registry.set_tag_quality(def.id_str(), TagQuality::CommLost) {
+                warn!(
+                    tag = %def.id_str(),
+                    plc = %plc_name,
+                    error = ?e,
+                    "failed to mark tag CommLost"
+                );
+            }
         }
     }
 

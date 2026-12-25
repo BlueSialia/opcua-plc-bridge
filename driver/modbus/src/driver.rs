@@ -837,10 +837,6 @@ impl ModbusDriver {
                             let is_illegal = err_str.contains("Illegal")
                                 || err_str.contains("Address")
                                 || err_str.contains("IllegalDataAddress");
-                            let is_device_failure = err_str.contains("Slave")
-                                && (err_str.contains("Failure")
-                                    || err_str.contains("Device")
-                                    || err_str.contains("Unavailable"));
                             if is_illegal {
                                 for mapping in &group_members {
                                     let _ = self.registry.set_tag_quality(
@@ -849,7 +845,7 @@ impl ModbusDriver {
                                     );
                                 }
                                 // advance to next chunk
-                            } else if is_device_failure || err_str == "Timeout" {
+                            } else {
                                 for mapping in &group_members {
                                     let _ = self.registry.set_tag_quality(
                                         mapping.tag_id.as_ref(),

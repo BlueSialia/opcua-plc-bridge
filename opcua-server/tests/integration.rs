@@ -117,6 +117,73 @@ async fn run_test_with_handles<F: std::future::Future<Output = ()>>(
     }
 }
 
+/// Freshly registered tags have `TagQuality::Initializing`. A client reading
+/// through `opcua_server::Server` must receive a non-Good status code rather
+/// than a placeholder value masquerading as Good, and must see Good once the
+/// tag transitions to `TagQuality::Good`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn initializing_read_is_non_good_over_opcua() {
+    let tag_id = "ns=2;s=init.tag";
+    let registry = make_registry(tag_id, false);
+    assert_eq!(
+        registry.get_tag(tag_id).expect("tag").quality,
+        TagQuality::Initializing,
+        "fresh tag must start in Initializing quality"
+    );
+
+    let cfg = base_config();
+    let namespace_uri = cfg.namespace_uri.clone();
+    let endpoint = cfg.endpoint_url();
+    let server = Server::new(Arc::new(cfg), registry.clone(), ok_write_handler());
+    let handle = server.start().expect("start plaintext server");
+    run_test_with_handles(vec![handle], async {
+        let client_ep = endpoint.clone();
+        let client = connect_retry(
+            move || ClientBuilder::default().connect(&client_ep),
+            &endpoint,
+        )
+        .await;
+        let async_client = client.into_async();
+        let node_id = tag_node_id(&async_client, &namespace_uri, "init.tag").await;
+
+        let dv = async_client
+            .read_value(&node_id)
+            .await
+            .expect("read initializing tag");
+        let status = dv.status().expect("initializing read has status code");
+        assert!(
+            !status.is_good(),
+            "Initializing tag read must not report Good, got {}",
+            status.name()
+        );
+
+        registry
+            .update_tag_value(
+                tag_id,
+                TagValue::UInt16(77),
+                TagQuality::Good,
+                OffsetDateTime::now_utc(),
+            )
+            .expect("update tag to Good");
+        let dv_good = async_client
+            .read_value(&node_id)
+            .await
+            .expect("read good tag");
+        assert!(
+            dv_good.status().expect("status present").is_good(),
+            "Good tag read must report Good status"
+        );
+        let scalar: ua::UInt16 = dv_good
+            .value()
+            .expect("variant")
+            .to_scalar()
+            .expect("UInt16 scalar");
+        assert_eq!(scalar.value(), 77);
+
+        async_client.disconnect().await;
+    })
+    .await;
+}
 
 /// Secure configurations must fail closed until exact endpoint and trust-store
 /// enforcement is implemented; startup must never fall back to plaintext or accept-all.
