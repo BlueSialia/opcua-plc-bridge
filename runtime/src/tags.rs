@@ -50,6 +50,24 @@ fn parse_data_type(s: &str) -> Result<TagDataType> {
     }
 }
 
+fn validate_fixed_word_count(data_type: &TagDataType, word_count: u16) -> Result<()> {
+    let required = match data_type {
+        TagDataType::Bool | TagDataType::Int16 | TagDataType::UInt16 => 1,
+        TagDataType::Int32 | TagDataType::UInt32 | TagDataType::Float => 2,
+        TagDataType::Int64 | TagDataType::UInt64 | TagDataType::Double | TagDataType::DateTime => 4,
+        TagDataType::String | TagDataType::ByteString => return Ok(()),
+    };
+    if word_count != required {
+        return Err(anyhow!(
+            "Incompatible word_count {} for data_type '{:?}' (requires exactly {})",
+            word_count,
+            data_type,
+            required
+        ));
+    }
+    Ok(())
+}
+
 /// Convert a `TagConfig` (from the runtime config file) into a
 /// `core_model::TagDefinition`, associating it with the given `plc_name`.
 ///
@@ -123,23 +141,7 @@ pub fn tagconfig_to_fins_mapping(t: &TagConfig) -> Result<driver_fins::TagMappin
     // Resolve the TagDataType from textual config so the FINS mapping carries the explicit data type.
     let dt = parse_data_type(&t.data_type)?;
 
-    // Validate word_count compatibility against the declared data type
-    match dt {
-        TagDataType::Float | TagDataType::Int32 | TagDataType::UInt32 if word_count < 2 => {
-            return Err(anyhow!(
-                "Incompatible word_count {} for data_type '{}' (needs >=2)",
-                word_count,
-                t.data_type
-            ));
-        }
-        TagDataType::Double if word_count < 4 => {
-            return Err(anyhow!(
-                "Incompatible word_count {} for data_type 'double' (needs >=4)",
-                word_count
-            ));
-        }
-        _ => {}
-    }
+    validate_fixed_word_count(&dt, word_count)?;
 
     let byte_order = parse_byte_order(t.byte_order.as_deref(), "FINS mapping")?;
 
@@ -189,23 +191,7 @@ pub fn tagconfig_to_modbus_mapping(t: &TagConfig) -> Result<driver_modbus::Modbu
         _ => driver_modbus::ModbusFunction::HoldingRegisters,
     };
 
-    // Validate word/quantity compatibility against the declared data type
-    match data_type {
-        TagDataType::Float | TagDataType::Int32 | TagDataType::UInt32 if quantity < 2 => {
-            return Err(anyhow!(
-                "Incompatible word_count {} for data_type '{}' (needs >=2)",
-                quantity,
-                t.data_type
-            ));
-        }
-        TagDataType::Double if quantity < 4 => {
-            return Err(anyhow!(
-                "Incompatible word_count {} for data_type 'double' (needs >=4)",
-                quantity
-            ));
-        }
-        _ => {}
-    }
+    validate_fixed_word_count(&data_type, quantity)?;
 
     let byte_order = parse_byte_order(t.byte_order.as_deref(), "Modbus mapping")?;
 
@@ -302,5 +288,30 @@ mod tests {
         assert_eq!(m.address, 0u16);
         assert_eq!(m.quantity, 2);
         assert_eq!(m.byte_order, WordOrder::BADC);
+    }
+
+    /// #feature DRV-MODBUS, DRV-FINS, UA-WRITE
+    #[test]
+    fn fixed_width_types_require_exact_mapping_width() {
+        let mut tag = TagConfig {
+            id: "wide".into(),
+            name: "wide".into(),
+            address: "100".into(),
+            data_type: "Int64".into(),
+            writable: true,
+            byte_order: None,
+            word_count: None,
+            area: None,
+        };
+        assert!(tagconfig_to_modbus_mapping(&tag).is_err());
+        assert!(tagconfig_to_fins_mapping(&tag).is_err());
+
+        tag.word_count = Some(3);
+        assert!(tagconfig_to_modbus_mapping(&tag).is_err());
+        assert!(tagconfig_to_fins_mapping(&tag).is_err());
+
+        tag.word_count = Some(4);
+        assert_eq!(tagconfig_to_modbus_mapping(&tag).unwrap().quantity, 4);
+        assert_eq!(tagconfig_to_fins_mapping(&tag).unwrap().word_count, 4);
     }
 }

@@ -263,6 +263,56 @@ impl ModbusDriver {
 }
 
 impl ModbusDriver {
+    fn validate_write_words(
+        mapping: &ModbusMapping,
+        value: &TagValue,
+        words: &[u16],
+    ) -> Result<(), DriverError> {
+        if !value.matches(&mapping.data_type) {
+            return Err(DriverError::other(format!(
+                "Write type {:?} does not match mapping type {:?} for '{}'",
+                value.data_type(),
+                mapping.data_type,
+                mapping.tag_id
+            )));
+        }
+        let fixed_width = match mapping.data_type {
+            TagDataType::Bool | TagDataType::Int16 | TagDataType::UInt16 => Some(1),
+            TagDataType::Int32 | TagDataType::UInt32 | TagDataType::Float => Some(2),
+            TagDataType::Int64
+            | TagDataType::UInt64
+            | TagDataType::Double
+            | TagDataType::DateTime => Some(4),
+            TagDataType::String | TagDataType::ByteString => None,
+        };
+        if let Some(required) = fixed_width
+            && words.len() != required
+        {
+            return Err(DriverError::other(format!(
+                "Write for '{}' requires exactly {required} registers, got {}",
+                mapping.tag_id,
+                words.len()
+            )));
+        }
+        if words.is_empty() || words.len() > usize::from(mapping.quantity) {
+            return Err(DriverError::other(format!(
+                "Write for '{}' requires {} registers within configured quantity {}",
+                mapping.tag_id,
+                words.len(),
+                mapping.quantity
+            )));
+        }
+        // Modbus Write Multiple Registers (function 16) permits at most 123 registers.
+        if words.len() > 123 {
+            return Err(DriverError::other(format!(
+                "Write for '{}' requires {} registers, exceeding the Modbus limit of 123",
+                mapping.tag_id,
+                words.len()
+            )));
+        }
+        Ok(())
+    }
+
     /// Internal implementation of a single read/write cycle, returning the
     /// driver-specific `DriverError`. The runtime-facing `ProtocolDriver` adapter
     /// calls this and converts errors into the boxed `DynDriverError`.
@@ -345,6 +395,35 @@ impl ModbusDriver {
                                 let mut cur = Cursor::new(&ordered_bytes);
                                 while let Ok(w) = cur.read_u16::<BigEndian>() {
                                     ordered_words.push(w);
+                                }
+
+                                if let Err(e) =
+                                    Self::validate_write_words(&mapping, &req.value, &ordered_words)
+                                {
+                                    warn!(tag = %mapping.tag_id, error = %e, "Rejecting invalid Modbus write width");
+                                    let _ = self.registry.set_tag_quality(
+                                        mapping.tag_id.as_ref(),
+                                        TagQuality::ConfigError,
+                                    );
+                                    if let Some(reply) = req.reply {
+                                        let _ = reply.send(Err(e.to_string()));
+                                    }
+                                    continue;
+                                }
+                                if req
+                                    .deadline
+                                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                                    || req.reply.as_ref().is_some_and(|reply| reply.is_closed())
+                                {
+                                    debug!(tag = %mapping.tag_id, "Discarding abandoned or expired Modbus write before reconnect");
+                                    if let Some(reply) = req.reply
+                                        && !reply.is_closed()
+                                    {
+                                        let _ = reply.send(Err(
+                                            "Write expired before transmission".to_string(),
+                                        ));
+                                    }
+                                    continue;
                                 }
 
                                 // take the persistent context out of the mutex (or reconnect)
@@ -904,20 +983,20 @@ impl ProtocolDriver for ModbusDriver {
                 ))));
             }
 
-            match m.data_type {
-                TagDataType::Float | TagDataType::Int32 | TagDataType::UInt32 if m.quantity < 2 => {
-                    return Err(Box::new(DriverError::mapping(format!(
-                        "Mapping '{}' data_type requires quantity >= 2",
-                        m.tag_id
-                    ))));
-                }
-                TagDataType::Double if m.quantity < 4 => {
-                    return Err(Box::new(DriverError::mapping(format!(
-                        "Mapping '{}' data_type 'Double' requires quantity >= 4",
-                        m.tag_id
-                    ))));
-                }
-                _ => {}
+            let required_quantity = match m.data_type {
+                TagDataType::Bool | TagDataType::Int16 | TagDataType::UInt16 => 1,
+                TagDataType::Int32 | TagDataType::UInt32 | TagDataType::Float => 2,
+                TagDataType::Int64
+                | TagDataType::UInt64
+                | TagDataType::Double
+                | TagDataType::DateTime => 4,
+                TagDataType::String | TagDataType::ByteString => 0,
+            };
+            if required_quantity > 0 && m.quantity != required_quantity {
+                return Err(Box::new(DriverError::mapping(format!(
+                    "Mapping '{}' data_type {:?} requires exact quantity {}, got {}",
+                    m.tag_id, m.data_type, required_quantity, m.quantity
+                ))));
             }
 
             match m.function {
@@ -1078,5 +1157,38 @@ mod tests {
         let regs = vec![0x1234u16, 0xABCDu16];
         let bytes = ModbusDriver::registers_to_bytes(&regs);
         assert_eq!(bytes, vec![0x12, 0x34, 0xAB, 0xCD]);
+    }
+
+    /// #feature DRV-MODBUS, UA-WRITE
+    #[test]
+    fn write_width_validation_rejects_invalid_lengths_and_types() {
+        let fixed = ModbusMapping::new(
+            "fixed",
+            0,
+            1,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::UInt16,
+            0,
+            true,
+            WordOrder::ABCD,
+        );
+        assert!(ModbusDriver::validate_write_words(&fixed, &TagValue::UInt16(1), &[]).is_err());
+        assert!(ModbusDriver::validate_write_words(&fixed, &TagValue::UInt16(1), &[0, 0]).is_err());
+        assert!(ModbusDriver::validate_write_words(&fixed, &TagValue::UInt32(1), &[0]).is_err());
+
+        let variable = ModbusMapping::new(
+            "variable",
+            0,
+            124,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::String,
+            0,
+            true,
+            WordOrder::ABCD,
+        );
+        let value = TagValue::String("x".into());
+        assert!(ModbusDriver::validate_write_words(&variable, &value, &[]).is_err());
+        assert!(ModbusDriver::validate_write_words(&variable, &value, &[0; 124]).is_err());
+        assert!(ModbusDriver::validate_write_words(&variable, &value, &[0; 123]).is_ok());
     }
 }
