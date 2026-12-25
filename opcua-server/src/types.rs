@@ -40,9 +40,8 @@ impl ServerHandle {
 
     /// Wait for the server task to finish. Returns any backend error if present.
     ///
-    /// Awaits the server tokio task first so it can stop the runner and drop the
-    /// bridge channel sender, which unblocks the write bridge thread. The thread
-    /// is joined afterwards to detect any panics.
+    /// Awaits the server task, then joins the cancelled write bridge on a blocking
+    /// worker so a misbehaving executor thread is never blocked by `join()`.
     pub async fn wait(self) -> Result<(), ServerError> {
         let result = match self.join_handle.await {
             Ok(res) => res,
@@ -52,7 +51,10 @@ impl ServerHandle {
             ))),
         };
         if let Some(h) = self.write_bridge_thread {
-            let _ = h.join();
+            tokio::task::spawn_blocking(move || h.join())
+                .await
+                .map_err(|e| ServerError::Other(format!("Write bridge join task failed: {e}")))?
+                .map_err(|_| ServerError::Other("Write bridge thread panicked".into()))?;
         }
         result
     }

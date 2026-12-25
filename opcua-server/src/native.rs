@@ -11,12 +11,12 @@ use open62541::{
 };
 use open62541::{ObjectNode, VariableNode};
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use time::OffsetDateTime;
 
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
-use crate::config::OpcUaConfig;
+use crate::config::{OpcUaConfig, WriteMode};
 use crate::error::ServerError;
 use crate::writes::{WriteHandlerArc, WriteRequest};
 use core_model::tag_value::TagDataType;
@@ -51,8 +51,8 @@ mod ns0 {
 pub(crate) struct BridgeWrite {
     pub(crate) tag_id: String,
     pub(crate) value: TagValue,
-    /// optional reply channel for confirmed ack
-    pub(crate) reply: Option<Sender<Result<(), String>>>,
+    pub(crate) deadline: Instant,
+    pub(crate) await_confirmation: bool,
 }
 
 /// Helper to map runtime `TagQuality` to OPC UA `ua::StatusCode`.
@@ -83,26 +83,50 @@ fn tagquality_to_ua_status(quality: &TagQuality) -> ua::StatusCode {
 pub(crate) struct TagDataSource {
     pub(crate) tag_id: String,
     pub(crate) registry: Arc<TagRegistry>,
-    pub(crate) write_tx: Sender<BridgeWrite>,
-    pub(crate) write_mode: crate::config::WriteMode,
-    /// confirmation timeout for ConfirmedAck mode
-    pub(crate) confirm_timeout: Duration,
+    pub(crate) write_tx: SyncSender<BridgeWrite>,
+    pub(crate) write_mode: WriteMode,
+    /// End-to-end transmission and confirmation deadline for each admitted write.
+    pub(crate) write_timeout: Duration,
 }
 
 impl TagDataSource {
     pub(crate) fn new(
         tag_id: String,
         registry: Arc<TagRegistry>,
-        write_tx: Sender<BridgeWrite>,
-        write_mode: crate::config::WriteMode,
-        confirm_timeout: Duration,
+        write_tx: SyncSender<BridgeWrite>,
+        write_mode: WriteMode,
+        write_timeout: Duration,
     ) -> Self {
         Self {
             tag_id,
             registry,
             write_tx,
             write_mode,
-            confirm_timeout,
+            write_timeout,
+        }
+    }
+
+    fn enqueue_write(&self, value: TagValue) -> DataSourceResult {
+        let bridge = BridgeWrite {
+            tag_id: self.tag_id.clone(),
+            value,
+            deadline: Instant::now() + self.write_timeout,
+            await_confirmation: self.write_mode == WriteMode::ConfirmedAck,
+        };
+        match self.write_tx.try_send(bridge) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                debug!("Write admission queue full for {}", self.tag_id);
+                Err(open62541::DataSourceError::from_status_code(
+                    ua::StatusCode::BADRESOURCEUNAVAILABLE,
+                ))
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                debug!("Write admission queue closed for {}", self.tag_id);
+                Err(open62541::DataSourceError::from_status_code(
+                    ua::StatusCode::BADINTERNALERROR,
+                ))
+            }
         }
     }
 
@@ -211,14 +235,11 @@ impl DataSource for TagDataSource {
         match self.registry.get_tag(&self.tag_id) {
             Ok(tag) => {
                 if let Some(variant) = Self::tagvalue_to_variant(&tag.value) {
-                    // Map Initializing -> GOOD so open62541's
-                    // typeCheckVariableNode (which runs during node
-                    // creation) does not treat non-GOOD as fatal.
-                    let status = if tag.quality == TagQuality::Initializing {
-                        ua::StatusCode::GOOD
-                    } else {
-                        tagquality_to_ua_status(&tag.quality)
-                    };
+                    // Returning Ok(()) reports service-level read success to
+                    // open62541 (so node type-checking accepts the variant),
+                    // while `with_status` propagates the actual tag quality
+                    // (e.g. Initializing -> UncertainSubNormal) to clients.
+                    let status = tagquality_to_ua_status(&tag.quality);
 
                     let source_ts = Self::offset_to_ua_dt(&tag.source_timestamp);
                     let server_ts = Self::offset_to_ua_dt(&tag.server_timestamp);
@@ -264,58 +285,7 @@ impl DataSource for TagDataSource {
             Ok(def) => {
                 let expected = def.data_type.clone();
                 match Self::variant_to_tagvalue(variant, &expected) {
-                    Ok(tag_value) => {
-                        // Prepare optional reply channel for confirmed ack
-                        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), String>>();
-                        let bridge = BridgeWrite {
-                            tag_id: self.tag_id.clone(),
-                            value: tag_value,
-                            reply: if self.write_mode == crate::config::WriteMode::ConfirmedAck {
-                                Some(reply_tx)
-                            } else {
-                                None
-                            },
-                        };
-
-                        // Send to the write processing thread. If send fails, return an error.
-                        if let Err(e) = self.write_tx.send(bridge) {
-                            debug!("Failed to enqueue write for {}: {}", self.tag_id, e);
-                            return Err(open62541::DataSourceError::from_status_code(
-                                ua::StatusCode::BADINTERNALERROR,
-                            ));
-                        }
-
-                        // If queued ack, return success immediately.
-                        if self.write_mode == crate::config::WriteMode::QueuedAck {
-                            return Ok(());
-                        }
-
-                        // Confirmed ack: wait for reply with timeout.
-                        match reply_rx.recv_timeout(self.confirm_timeout) {
-                            Ok(Ok(())) => Ok(()),
-                            Ok(Err(err_msg)) => {
-                                debug!(
-                                    "Driver reported write failure for {}: {}",
-                                    self.tag_id, err_msg
-                                );
-                                Err(open62541::DataSourceError::from_status_code(
-                                    ua::StatusCode::BADINTERNALERROR,
-                                ))
-                            }
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                debug!("Write confirmation timed out for {}", self.tag_id);
-                                Err(open62541::DataSourceError::from_status_code(
-                                    ua::StatusCode::BADINTERNALERROR,
-                                ))
-                            }
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                                debug!("Write confirmation channel closed for {}", self.tag_id);
-                                Err(open62541::DataSourceError::from_status_code(
-                                    ua::StatusCode::BADINTERNALERROR,
-                                ))
-                            }
-                        }
-                    }
+                    Ok(tag_value) => self.enqueue_write(tag_value),
                     Err(conv_err) => {
                         debug!(
                             "Variant -> TagValue conversion failed for {}: {}",
@@ -402,8 +372,10 @@ pub fn start_native_server(
     // Register our namespace URI and obtain index.
     let ns_index = server.add_namespace(&cfg.namespace_uri);
 
-    // Prepare bridge channel: blocking std mpsc used by DataSource to enqueue writes
-    let (bridge_tx, bridge_rx): (Sender<BridgeWrite>, Receiver<BridgeWrite>) = mpsc::channel();
+    // Bound admission independently of the driver queues. The synchronous open62541
+    // callback never waits for PLC I/O and receives backpressure when this queue is full.
+    let (bridge_tx, bridge_rx): (SyncSender<BridgeWrite>, Receiver<BridgeWrite>) =
+        mpsc::sync_channel(cfg.write_queue_capacity);
 
     let tokio_handle = match std::panic::catch_unwind(|| tokio::runtime::Handle::current()) {
         Ok(h) => h,
@@ -421,32 +393,43 @@ pub fn start_native_server(
     let processing_thread = std::thread::Builder::new()
         .name("opcua-write-bridge".into())
         .spawn(move || {
-            loop {
+            while !write_bridge_shutdown_signal.load(Ordering::Acquire) {
                 match bridge_rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(bw) => {
+                        if write_bridge_shutdown_signal.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if Instant::now() >= bw.deadline {
+                            debug!(tag = %bw.tag_id, "Discarding expired write before runtime handling");
+                            continue;
+                        }
                         let tag_id = bw.tag_id.clone();
-                        let value = bw.value.clone();
-                        let reply = bw.reply;
-
                         let req = WriteRequest {
-                            tag_id: tag_id.clone(),
-                            value: value.clone(),
-                            deadline: Some(Instant::now() + Duration::from_secs(5)),
-                            await_confirmation: true,
+                            tag_id: bw.tag_id,
+                            value: bw.value,
+                            deadline: Some(bw.deadline),
+                            await_confirmation: bw.await_confirmation,
                         };
 
                         let fut = write_handler_clone.handle_write(req);
-                        let res = tokio_handle.block_on(fut);
-
-                        if let Some(tx) = reply {
-                            let _ = tx.send(res.map_err(|e| format!("{}", e)));
+                        let result = tokio_handle.block_on(async {
+                            futures::pin_mut!(fut);
+                            let shutdown = async {
+                                while !write_bridge_shutdown_signal.load(Ordering::Acquire) {
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                }
+                            };
+                            futures::pin_mut!(shutdown);
+                            match futures::future::select(fut, shutdown).await {
+                                futures::future::Either::Left((result, _)) => Some(result),
+                                futures::future::Either::Right(_) => None,
+                            }
+                        });
+                        if let Some(Err(e)) = result {
+                            warn!(tag = %tag_id, error = %e, "Asynchronous write failed");
                         }
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if write_bridge_shutdown_signal.load(Ordering::Relaxed) {
-                            break;
-                        }
-                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
@@ -530,7 +513,7 @@ pub fn start_native_server(
             registry.clone(),
             bridge_tx.clone(),
             cfg.write_mode,
-            Duration::from_secs(5),
+            write_timeout,
         );
 
         let string_node_id = id_str.split(";s=").nth(1).unwrap_or(&id_str);
@@ -593,7 +576,8 @@ pub fn start_native_server(
             tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
-                        info!("Shutdown requested for native OPC UA server; signalling runner");
+                        info!("Shutdown requested for native OPC UA server; signalling runner and write bridge");
+                        write_bridge_shutdown.store(true, Ordering::Release);
                         shutdown_flag.store(true, Ordering::Relaxed);
                         break;
                     }
@@ -602,7 +586,7 @@ pub fn start_native_server(
         }
 
         let _ = runner_handle.await;
-        write_bridge_shutdown.store(true, Ordering::Relaxed);
+        write_bridge_shutdown.store(true, Ordering::Release);
         drop(bridge_tx);
         Ok(())
     });
@@ -617,12 +601,39 @@ pub fn start_native_server(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::WriteMode;
     use core_model::{TagDataType, TagDefinition, TagRegistry, TagValue};
     use open62541::ua;
     use std::sync::Arc;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    fn free_local_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind ephemeral port")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    }
+
+    async fn tag_node_id(
+        client: &open62541::AsyncClient,
+        namespace_uri: &str,
+        string_id: &str,
+    ) -> ua::NodeId {
+        let namespaces = client
+            .read_value(&ua::NodeId::ns0(2255))
+            .await
+            .expect("read NamespaceArray")
+            .value()
+            .expect("NamespaceArray value")
+            .to_array::<ua::String>()
+            .expect("NamespaceArray is string array");
+        let index = namespaces
+            .iter()
+            .position(|uri| uri.as_str() == Some(namespace_uri))
+            .expect("namespace URI registered");
+        ua::NodeId::string(u16::try_from(index).expect("ns index fits u16"), string_id)
+    }
 
     /// Simulate a FINS-like tag data source.
     ///
@@ -679,7 +690,7 @@ mod tests {
         assert_eq!(recovered, TagValue::UInt16(0));
 
         // -- Write path: bridge-write channel enqueue -------------------------
-        let (write_tx, write_rx) = mpsc::channel::<BridgeWrite>();
+        let (write_tx, write_rx) = mpsc::sync_channel::<BridgeWrite>(1);
 
         let _ds = TagDataSource::new(
             "ns=1;s=fins.D100".into(),
@@ -693,16 +704,17 @@ mod tests {
         let bridge = BridgeWrite {
             tag_id: "ns=1;s=fins.D100".into(),
             value: TagValue::UInt16(4660), // 0x1234 — classic FINS test value
-            reply: None,                   // QueuedAck — no confirmation needed
+            deadline: Instant::now() + Duration::from_secs(1),
+            await_confirmation: false,
         };
         // The TagDataSource holds a clone of write_tx; we use the same channel.
-        _ds.write_tx.send(bridge).expect("send bridge write");
+        _ds.write_tx.try_send(bridge).expect("send bridge write");
 
         // Verify the bridge-write payload arrived intact
         let received = write_rx.recv().expect("receive bridge write");
         assert_eq!(received.tag_id, "ns=1;s=fins.D100");
         assert_eq!(received.value, TagValue::UInt16(4660));
-        assert!(received.reply.is_none());
+        assert!(!received.await_confirmation);
     }
 
     /// Test that `variant_to_tagvalue` correctly converts OPC UA variants for
@@ -806,165 +818,124 @@ mod tests {
         assert!(err.contains("UInt16"), "error should mention UInt16: {err}");
     }
 
-    /// Verify the end-to-end write confirmation flow used by `ConfirmedAck`.
-    ///
-    /// This test exercises the exact same channel pattern the real
-    /// `DataSource::write()` callback uses under `ConfirmedAck`:
-    ///
-    /// 1. A `BridgeWrite` carrying a `reply` channel is enqueued.
-    /// 2. The bridge processor (simulated here) receives the write, processes
-    ///    it, and sends `Ok(())` back through the reply channel.
-    /// 3. The caller waits on the reply channel with a timeout and receives
-    ///    the success confirmation.
-    ///
-    /// Additionally, the test verifies that a disconnected reply channel
-    /// (processor dropped) results in a `Disconnected` error, and that the
-    /// timeout correctly fires when the processor never responds.
+    /// Admission is bounded and carries one deadline plus the confirmation policy.
     /// #feature UA-WRITE
-    #[tokio::test]
-    async fn write_confirmation_with_confirmed_ack() {
-        let defs = vec![TagDefinition::new(
+    #[test]
+    fn write_admission_is_bounded() {
+        let def = TagDefinition::new(
             "ns=1;s=tag.confirm",
             "ConfirmTag",
             "W200",
             TagDataType::UInt16,
             "PLC",
-        )];
-        let registry = Arc::new(TagRegistry::from_definitions(&defs).expect("build registry"));
-
-        let (write_tx, write_rx) = mpsc::channel::<BridgeWrite>();
-        let confirm_timeout = Duration::from_millis(500);
-
+        );
+        let registry = Arc::new(TagRegistry::from_definitions(&[def]).expect("build registry"));
+        let (write_tx, write_rx) = mpsc::sync_channel::<BridgeWrite>(1);
         let ds = TagDataSource::new(
             "ns=1;s=tag.confirm".into(),
             registry,
             write_tx,
             WriteMode::ConfirmedAck,
-            confirm_timeout,
+            Duration::from_millis(500),
         );
 
-        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), String>>();
-
-        let bridge = BridgeWrite {
-            tag_id: "ns=1;s=tag.confirm".into(),
-            value: TagValue::UInt16(99),
-            reply: Some(reply_tx),
-        };
-
-        ds.write_tx.send(bridge).expect("send bridge write");
-
-        let processor_handle = tokio::task::spawn_blocking(move || {
-            let received = write_rx.recv().expect("processor received write");
-            assert_eq!(received.tag_id, "ns=1;s=tag.confirm");
-            assert_eq!(received.value, TagValue::UInt16(99));
-
-            received
-                .reply
-                .expect("ConfirmedAck must have reply channel")
-                .send(Ok(()))
-                .expect("ack sent");
-        });
-
-        let result = reply_rx
-            .recv_timeout(confirm_timeout)
-            .expect("confirmation within timeout");
-        assert!(result.is_ok(), "write should be acknowledged successfully");
-
-        processor_handle.await.expect("processor task");
-    }
-
-    /// Negative case: when the reply sender is dropped before acknowledging,
-    /// the receiver must get a `Disconnected` error.
-    /// #feature UA-WRITE
-    #[tokio::test]
-    async fn write_confirmation_reply_disconnected() {
-        let defs = vec![TagDefinition::new(
-            "ns=1;s=tag.drop",
-            "DropTag",
-            "W300",
-            TagDataType::UInt16,
-            "PLC",
-        )];
-        let registry = Arc::new(TagRegistry::from_definitions(&defs).expect("build registry"));
-
-        let (write_tx, _write_rx) = mpsc::channel::<BridgeWrite>();
-
-        let ds = TagDataSource::new(
-            "ns=1;s=tag.drop".into(),
-            registry,
-            write_tx,
-            WriteMode::ConfirmedAck,
-            Duration::from_millis(200),
+        ds.enqueue_write(TagValue::UInt16(99))
+            .expect("first write admitted");
+        assert!(
+            ds.enqueue_write(TagValue::UInt16(100)).is_err(),
+            "a full admission queue must apply backpressure"
         );
+        let received = write_rx.recv().expect("admitted write");
+        assert!(received.await_confirmation);
+        assert!(received.deadline > Instant::now());
 
-        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), String>>();
-
-        let bridge = BridgeWrite {
-            tag_id: "ns=1;s=tag.drop".into(),
-            value: TagValue::UInt16(1),
-            reply: Some(reply_tx),
-        };
-
-        ds.write_tx.send(bridge).expect("send bridge write");
-
-        drop(ds);
-        drop(_write_rx);
-
-        let result = reply_rx.recv_timeout(Duration::from_millis(100));
-        match result {
-            Err(mpsc::RecvTimeoutError::Disconnected) => {}
-            other => panic!("expected RecvTimeoutError::Disconnected, got {:?}", other),
-        }
+        drop(write_rx);
+        assert!(
+            ds.enqueue_write(TagValue::UInt16(101)).is_err(),
+            "a disconnected admission queue must reject writes"
+        );
     }
 
-    /// Negative case: when no one responds within the timeout window, the
-    /// receiver gets a `Timeout` error.
-    /// #feature UA-WRITE
-    #[tokio::test]
-    async fn write_confirmation_timeout() {
-        let defs = vec![TagDefinition::new(
+    /// A pending PLC confirmation must not stall the open62541 iteration thread.
+    /// #feature UA-WRITE, UA-READ
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pending_write_confirmation_does_not_block_opcua_reads() {
+        let mut def = TagDefinition::new(
             "ns=1;s=tag.slow",
             "SlowTag",
             "W400",
             TagDataType::UInt16,
             "PLC",
-        )];
-        let registry = Arc::new(TagRegistry::from_definitions(&defs).expect("build registry"));
-
-        let (write_tx, write_rx) = mpsc::channel::<BridgeWrite>();
-
-        let ds = TagDataSource::new(
-            "ns=1;s=tag.slow".into(),
-            registry,
-            write_tx,
-            WriteMode::ConfirmedAck,
-            Duration::from_millis(50),
         );
+        def.writable = true;
+        let registry = Arc::new(TagRegistry::from_definitions(&[def]).expect("build registry"));
 
-        let (reply_tx, reply_rx) = mpsc::channel::<Result<(), String>>();
+        let write_handler: WriteHandlerArc = Arc::new(|req: WriteRequest| async move {
+            assert!(req.await_confirmation);
+            assert!(req.deadline.is_some());
+            std::future::pending::<()>().await;
+            Ok(())
+        });
 
-        let bridge = BridgeWrite {
-            tag_id: "ns=1;s=tag.slow".into(),
-            value: TagValue::UInt16(1),
-            reply: Some(reply_tx),
-        };
+        let mut cfg = OpcUaConfig::default_local();
+        cfg.bind_addr = "127.0.0.1".into();
+        cfg.port = free_local_port();
+        cfg.write_confirm_timeout_ms = 150;
+        let namespace_uri = cfg.namespace_uri.clone();
+        let endpoint = cfg.endpoint_url();
 
-        ds.write_tx.send(bridge).expect("send bridge write");
+        let handle =
+            start_native_server(cfg, registry, write_handler, None).expect("start native server");
 
-        let received = write_rx.recv().expect("processor received write");
+        let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
+            let endpoint_for_connect = endpoint.clone();
+            let client = tokio::task::spawn_blocking(move || {
+                let mut last_err = None;
+                for _ in 0..60 {
+                    match open62541::ClientBuilder::default()
+                        .timeout(Duration::from_secs(5))
+                        .connect(&endpoint_for_connect)
+                    {
+                        Ok(c) => return c,
+                        Err(e) => {
+                            last_err = Some(e);
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+                panic!("client failed to connect: {last_err:?}");
+            })
+            .await
+            .expect("connect task");
+            let async_client = client.into_async();
+            let node_id = tag_node_id(&async_client, &namespace_uri, "tag.slow").await;
 
-        std::thread::sleep(Duration::from_millis(200));
-        received
-            .reply
-            .expect("ConfirmedAck must have reply")
-            .send(Ok(()))
-            .expect("late ack");
+            async_client
+                .write_value(
+                    &node_id,
+                    &ua::DataValue::new(ua::Variant::scalar(ua::UInt16::new(42))),
+                )
+                .await
+                .expect("write is acknowledged after bounded admission");
 
-        let result = reply_rx.recv_timeout(Duration::from_millis(50));
-        match result {
-            Ok(Ok(())) => {}
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            other => panic!("unexpected result: {:?}", other),
-        }
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                async_client.read_value(&node_id),
+            )
+            .await
+            .expect("read remains responsive while driver confirmation is pending")
+            .expect("read request succeeds");
+
+            async_client.disconnect().await;
+        }))
+        .await;
+
+        handle.shutdown().expect("shutdown");
+        tokio::time::timeout(Duration::from_secs(2), handle.wait())
+            .await
+            .expect("server stops within timeout")
+            .expect("server exit");
+
+        outcome.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
     }
 }
