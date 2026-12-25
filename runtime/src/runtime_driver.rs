@@ -66,6 +66,12 @@ impl RuntimeDriver {
         }
     }
 
+    /// Set the maximum delay between failed polling attempts.
+    pub fn with_max_backoff_secs(mut self, max_backoff_secs: u64) -> Self {
+        self.max_backoff_secs = max_backoff_secs;
+        self
+    }
+
     /// Set an optional health sender.
     pub fn set_health_sender(&mut self, tx: mpsc::Sender<JsonValue>) {
         self.health_tx = Some(tx);
@@ -107,12 +113,21 @@ impl RuntimeDriver {
             ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
             // Apply the previously-computed initial jitter (if any) before the first poll tick.
-            if initial_jitter_ms > 0 {
-                debug!(driver=%name, jitter_ms = initial_jitter_ms, "initial jitter before first poll");
-                time::sleep(Duration::from_millis(initial_jitter_ms)).await;
-            }
+            let mut pending_jitter_ms = initial_jitter_ms;
 
-            loop {
+            'poll: loop {
+                if pending_jitter_ms > 0 {
+                    let jitter_ms = std::mem::take(&mut pending_jitter_ms);
+                    debug!(driver=%name, jitter_ms, "initial jitter before first poll");
+                    tokio::select! {
+                        _ = time::sleep(Duration::from_millis(jitter_ms)) => {}
+                        _ = shutdown_rx.changed() => {
+                            debug!(driver=%name, "shutdown requested during initial jitter, exiting poll loop");
+                            break 'poll;
+                        }
+                    }
+                }
+
                 tokio::select! {
                     _ = ticker.tick() => {
                         // If we previously had a backoff set, respect it before running the next cycle.
@@ -123,13 +138,22 @@ impl RuntimeDriver {
                                 _ = time::sleep(Duration::from_secs(backoff_secs)) => { /* backoff elapsed, continue */ }
                                 _ = shutdown_rx.changed() => {
                                     debug!(driver=%name, "shutdown requested during backoff, exiting poll loop");
-                                    break;
+                                    break 'poll;
                                 }
                             }
                         }
 
-                        // Run a single read cycle
-                        match driver.read_cycle().await {
+                        // Run a single read cycle, racing it against shutdown so a
+                        // hanging cycle cannot delay stop().
+                        let cycle_result = tokio::select! {
+                            result = driver.read_cycle() => result,
+                            _ = shutdown_rx.changed() => {
+                                debug!(driver=%name, "shutdown requested during read_cycle, exiting poll loop");
+                                break 'poll;
+                            }
+                        };
+
+                        match cycle_result {
                             Ok(()) => {
                                 // Reset backoff on success
                                 backoff_secs = 0;
@@ -140,7 +164,14 @@ impl RuntimeDriver {
 
                                 // Query optional health and emit if present (best-effort, non-blocking)
                                 if let Some(tx) = &health_tx {
-                                    match driver.health().await {
+                                    let health_result = tokio::select! {
+                                        result = driver.health() => result,
+                                        _ = shutdown_rx.changed() => {
+                                            debug!(driver=%name, "shutdown requested during health query, exiting poll loop");
+                                            break 'poll;
+                                        }
+                                    };
+                                    match health_result {
                                         Ok(Some(h)) => {
                                             let mut map = serde_json::Map::new();
                                             map.insert("plc".to_string(), JsonValue::String(name.clone()));
@@ -191,7 +222,7 @@ impl RuntimeDriver {
                     }
                     _ = shutdown_rx.changed() => {
                         debug!(driver=%name, "shutdown requested, exiting poll loop");
-                        break;
+                        break 'poll;
                     }
                 }
             }
@@ -207,14 +238,23 @@ impl RuntimeDriver {
     pub async fn stop(&self) {
         let _ = self.shutdown_tx.send(true);
 
-        // Take the handle and await it
+        const STOP_GRACE: Duration = Duration::from_secs(5);
+
+        // Take the handle and await it under a bounded grace period.
         let mut h = self.poll_handle.lock().await;
-        if let Some(handle) = h.take() {
-            // Await the join; ignore panics but log them.
-            match handle.await {
-                Ok(_) => debug!(driver=%self.name, "poller stopped gracefully"),
-                Err(join_err) => {
+        if let Some(mut handle) = h.take() {
+            match time::timeout(STOP_GRACE, &mut handle).await {
+                Ok(Ok(_)) => debug!(driver=%self.name, "poller stopped gracefully"),
+                Ok(Err(join_err)) => {
                     warn!(driver=%self.name, error = ?join_err, "poller task join error")
+                }
+                Err(_) => {
+                    warn!(
+                        driver=%self.name,
+                        grace_secs = STOP_GRACE.as_secs(),
+                        "poller did not stop within grace period; aborting task"
+                    );
+                    handle.abort();
                 }
             }
         } else {
@@ -296,6 +336,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn configured_max_backoff_is_retained() {
+        let proto = Arc::new(DummyProtoDriver) as Arc<dyn ProtocolDriver>;
+        let registry = Arc::new(TagRegistry::from_definitions(&[]).expect("empty registry"));
+        let rd = RuntimeDriver::new(proto, "test-plc", Duration::from_millis(10), registry)
+            .with_max_backoff_secs(7);
+        assert_eq!(rd.max_backoff_secs, 7);
+    }
+
     /// #feature DRV-MODBUS
     #[tokio::test]
     async fn runtime_driver_start_stop() {
@@ -321,5 +370,222 @@ mod tests {
         while let Ok(Some(_)) = rx.try_recv().map(Some) {
             // drain
         }
+    }
+
+    struct HangingReadDriver {
+        entered_tx: mpsc::Sender<()>,
+    }
+
+    impl ProtocolDriver for HangingReadDriver {
+        fn read_cycle(&self) -> DriverFuture<'_, Result<(), DynDriverError>> {
+            Box::pin(async move {
+                let _ = self.entered_tx.send(()).await;
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+        }
+
+        fn submit_write<'a>(
+            &'a self,
+            _tag_id: &'a str,
+            _value: TagValue,
+        ) -> DriverFuture<'a, Result<(), DynDriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct FailingReadDriver;
+
+    impl ProtocolDriver for FailingReadDriver {
+        fn read_cycle(&self) -> DriverFuture<'_, Result<(), DynDriverError>> {
+            Box::pin(async {
+                let err: DynDriverError =
+                    Box::new(std::io::Error::other("simulated communication failure"));
+                Err::<(), DynDriverError>(err)
+            })
+        }
+
+        fn submit_write<'a>(
+            &'a self,
+            _tag_id: &'a str,
+            _value: TagValue,
+        ) -> DriverFuture<'a, Result<(), DynDriverError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_hanging_read_cycle() {
+        let (entered_tx, mut entered_rx) = mpsc::channel::<()>(1);
+        let proto = Arc::new(HangingReadDriver { entered_tx }) as Arc<dyn ProtocolDriver>;
+        let defs = vec![core_model::TagDefinition::new(
+            "t1",
+            "t1",
+            "D100",
+            core_model::TagDataType::UInt16,
+            "hang-plc",
+        )];
+        let registry = Arc::new(TagRegistry::from_definitions(&defs).expect("build registry"));
+        let rd = RuntimeDriver::new(proto, "hang-plc", Duration::from_millis(10), registry);
+        rd.start().await;
+
+        tokio::time::timeout(Duration::from_secs(1), entered_rx.recv())
+            .await
+            .expect("read_cycle should start")
+            .expect("entry signal channel open");
+
+        tokio::time::timeout(Duration::from_millis(500), rd.stop())
+            .await
+            .expect("stop should cancel hanging read_cycle promptly");
+    }
+
+    #[test]
+    fn mark_all_tags_comm_lost_marks_only_matching_plc() {
+        let defs = vec![
+            core_model::TagDefinition::new(
+                "t1",
+                "t1",
+                "D100",
+                core_model::TagDataType::UInt16,
+                "plc-a",
+            ),
+            core_model::TagDefinition::new(
+                "t2",
+                "t2",
+                "D101",
+                core_model::TagDataType::UInt16,
+                "plc-a",
+            ),
+            core_model::TagDefinition::new(
+                "t3",
+                "t3",
+                "D102",
+                core_model::TagDataType::UInt16,
+                "plc-b",
+            ),
+        ];
+        let registry = TagRegistry::from_definitions(&defs).expect("build registry");
+        registry
+            .set_tag_quality("t3", TagQuality::Good)
+            .expect("set t3 good");
+
+        RuntimeDriver::mark_all_tags_comm_lost("plc-a", &registry);
+
+        assert_eq!(
+            registry.get_tag("t1").expect("t1").quality,
+            TagQuality::CommLost
+        );
+        assert_eq!(
+            registry.get_tag("t2").expect("t2").quality,
+            TagQuality::CommLost
+        );
+        assert_eq!(
+            registry.get_tag("t3").expect("t3").quality,
+            TagQuality::Good
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_read_cycle_marks_all_plc_tags_comm_lost() {
+        let defs = vec![
+            core_model::TagDefinition::new(
+                "a1",
+                "a1",
+                "D0",
+                core_model::TagDataType::UInt16,
+                "plc-a",
+            ),
+            core_model::TagDefinition::new(
+                "a2",
+                "a2",
+                "D1",
+                core_model::TagDataType::UInt16,
+                "plc-a",
+            ),
+            core_model::TagDefinition::new(
+                "b1",
+                "b1",
+                "D2",
+                core_model::TagDataType::UInt16,
+                "plc-b",
+            ),
+        ];
+        let registry = Arc::new(TagRegistry::from_definitions(&defs).expect("build registry"));
+        registry
+            .set_tag_quality("b1", TagQuality::Good)
+            .expect("set b1 good");
+
+        let proto = Arc::new(FailingReadDriver) as Arc<dyn ProtocolDriver>;
+        let mut rd =
+            RuntimeDriver::new(proto, "plc-a", Duration::from_millis(10), registry.clone());
+        let (tx, mut rx) = mpsc::channel::<JsonValue>(8);
+        rd.set_health_sender(tx);
+        rd.start().await;
+
+        // The error health event is emitted after marking tags CommLost.
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("health event within timeout")
+            .expect("health channel open");
+        assert_eq!(
+            event.get("status").and_then(|v| v.as_str()),
+            Some("error"),
+            "expected error health event, got {event}"
+        );
+
+        assert_eq!(
+            registry.get_tag("a1").expect("a1").quality,
+            TagQuality::CommLost
+        );
+        assert_eq!(
+            registry.get_tag("a2").expect("a2").quality,
+            TagQuality::CommLost
+        );
+        assert_eq!(
+            registry.get_tag("b1").expect("b1").quality,
+            TagQuality::Good
+        );
+
+        rd.stop().await;
+    }
+
+    #[tokio::test]
+    async fn successful_cycle_preserves_config_error_quality() {
+        let defs = vec![core_model::TagDefinition::new(
+            "cfg",
+            "cfg",
+            "D0",
+            core_model::TagDataType::UInt16,
+            "plc-a",
+        )];
+        let registry = Arc::new(TagRegistry::from_definitions(&defs).expect("build registry"));
+        registry
+            .set_tag_quality("cfg", TagQuality::ConfigError)
+            .expect("set config error");
+
+        let proto = Arc::new(DummyProtoDriver) as Arc<dyn ProtocolDriver>;
+        let mut rd =
+            RuntimeDriver::new(proto, "plc-a", Duration::from_millis(10), registry.clone());
+        let (tx, mut rx) = mpsc::channel::<JsonValue>(8);
+        rd.set_health_sender(tx);
+        rd.start().await;
+
+        // The ok health event is emitted after a successful cycle completes.
+        let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("health event within timeout")
+            .expect("health channel open");
+        assert_eq!(
+            event.get("status").and_then(|v| v.as_str()),
+            Some("ok"),
+            "expected ok health event, got {event}"
+        );
+
+        assert_eq!(
+            registry.get_tag("cfg").expect("cfg").quality,
+            TagQuality::ConfigError
+        );
+
+        rd.stop().await;
     }
 }

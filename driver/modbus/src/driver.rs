@@ -129,26 +129,18 @@ impl ModbusDriver {
         self.write_tx.clone()
     }
 
-    /// Internal helper to perform a reconnect with backoff and return a connected client.
+    /// Establish one connection attempt. Reconnect backoff is owned by `RuntimeDriver`.
     async fn connect_with_backoff(&self) -> Result<ClientContext, DriverError> {
-        let mut backoff = 1u64;
-        loop {
-            match tokio_modbus::client::tcp::connect(self.config.endpoint).await {
-                Ok(mut ctx) => {
-                    // Set the Modbus unit (slave) as requested by the user configuration.
-                    // This is required for multi-slave environments to target the correct device.
-                    ctx.set_slave(Slave(self.config.unit_id));
-                    debug!(endpoint = %self.config.endpoint, unit = self.config.unit_id, "Connected to Modbus TCP");
-                    return Ok(ctx);
-                }
-                Err(e) => {
-                    warn!(error = ?e, endpoint = %self.config.endpoint, "Failed to connect to Modbus TCP, retrying");
-                    time::sleep(Duration::from_secs(backoff)).await;
-                    backoff =
-                        std::cmp::min(self.config.max_backoff_secs, backoff.saturating_mul(2));
-                }
-            }
-        }
+        let mut ctx = time::timeout(
+            Duration::from_millis(self.config.io_timeout_ms),
+            tokio_modbus::client::tcp::connect(self.config.endpoint),
+        )
+        .await
+        .map_err(|_| DriverError::Timeout)?
+        .map_err(DriverError::Io)?;
+        ctx.set_slave(Slave(self.config.unit_id));
+        debug!(endpoint = %self.config.endpoint, unit = self.config.unit_id, "Connected to Modbus TCP");
+        Ok(ctx)
     }
 
     /// Decode registers (Vec<u16>) into raw bytes (big-endian per Modbus spec).

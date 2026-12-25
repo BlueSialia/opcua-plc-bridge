@@ -105,7 +105,8 @@ async fn setup_fins_driver(
         plc.name.clone(),
         Duration::from_millis(plc.cycle_ms),
         registry.clone(),
-    );
+    )
+    .with_max_backoff_secs(plc.max_backoff_secs.unwrap_or(30));
     runtime_drv.set_health_sender(health_tx.clone());
     let runtime_drv = Arc::new(runtime_drv);
     runtime_drv.start().await;
@@ -159,7 +160,8 @@ async fn setup_modbus_driver(
         plc.name.clone(),
         Duration::from_millis(plc.cycle_ms),
         registry.clone(),
-    );
+    )
+    .with_max_backoff_secs(plc.max_backoff_secs.unwrap_or(30));
     runtime_drv.set_health_sender(health_tx.clone());
     let runtime_drv = Arc::new(runtime_drv);
     runtime_drv.start().await;
@@ -199,6 +201,25 @@ fn build_opcua_config(
             reject_store_dir: opcua_cfg.reject_store_dir.clone(),
             min_key_length: opcua_cfg.min_key_length.unwrap_or(2048),
         },
+    }
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+            .context("Failed to listen for SIGTERM")?;
+        tokio::select! {
+            result = signal::ctrl_c() => result.context("Failed to listen for Ctrl-C")?,
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        signal::ctrl_c()
+            .await
+            .context("Failed to listen for Ctrl-C")
     }
 }
 
@@ -343,21 +364,23 @@ async fn main() -> Result<()> {
         .start()
         .map_err(|e| anyhow!("OPC UA server error: {}", e))?;
 
-    info!("Runtime started. Press Ctrl-C to shutdown.");
+    info!("Runtime started. Press Ctrl-C or send SIGTERM to shutdown.");
 
-    signal::ctrl_c()
-        .await
-        .map_err(|e| anyhow!("Failed to listen for ctrl-c: {}", e))?;
+    wait_for_shutdown_signal().await?;
     info!("Shutdown signal received, shutting down...");
 
+    // Stop admitting new work before waiting for driver pollers.
+    server_handle
+        .shutdown()
+        .map_err(|e| anyhow!("Failed to request server shutdown: {}", e))?;
     for d in &drivers {
         d.stop().await;
     }
 
-    server_handle
-        .shutdown()
-        .map_err(|e| anyhow!("Failed to request server shutdown: {}", e))?;
-    let _ = server_handle.wait().await;
+    tokio::time::timeout(Duration::from_secs(10), server_handle.wait())
+        .await
+        .context("Timed out waiting for OPC UA server shutdown")?
+        .map_err(|e| anyhow!("OPC UA server shutdown failed: {}", e))?;
 
     info!("Shutdown complete.");
     Ok(())

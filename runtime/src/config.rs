@@ -241,7 +241,26 @@ pub fn load_runtime_config(path: &Path, text: &str) -> Result<RuntimeConfig, Str
         },
     };
 
+    if cfg.health_channel_capacity == Some(0)
+        || cfg.driver_write_send_timeout_ms == Some(0)
+        || cfg.write_confirm_timeout_ms == Some(0)
+        || cfg.write_queue_capacity == Some(0)
+    {
+        return Err(
+            "Runtime channel capacities and write timeouts must be greater than zero".into(),
+        );
+    }
+
     for plc in &cfg.plcs {
+        if plc.max_backoff_secs == Some(0)
+            || plc.io_timeout_ms == Some(0)
+            || plc.max_words_per_request == Some(0)
+        {
+            return Err(format!(
+                "Invalid zero timeout/backoff/request size for {}",
+                plc.name
+            ));
+        }
         if plc.cycle_ms < 10 {
             return Err(format!(
                 "Invalid cycle_ms for {}: {} (must be >= 10)",
