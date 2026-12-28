@@ -38,11 +38,6 @@ pub struct TagDefinition {
     #[serde(default)]
     pub byte_order: WordOrder,
 
-    /// Optional per-tag staleness threshold in milliseconds. If present, the runtime
-    /// may mark the tag as stale when the last source timestamp is older than this value.
-    #[serde(default)]
-    pub stale_after_ms: Option<u64>,
-
     /// Optional arbitrary metadata (driver-specific hints, units, scaling, etc.).
     #[serde(default)]
     pub metadata: Option<serde_json::Value>,
@@ -92,7 +87,6 @@ impl TagDefinition {
             data_type,
             writable: false,
             byte_order: WordOrder::default(),
-            stale_after_ms: None,
             metadata: None,
             plc_name: plc_name.into(),
         }
@@ -111,11 +105,6 @@ impl TagDefinition {
     /// address as &str.
     pub fn address_str(&self) -> &str {
         self.address.as_ref()
-    }
-
-    /// Per-tag staleness threshold in milliseconds (if configured).
-    pub fn stale_after_ms(&self) -> Option<u64> {
-        self.stale_after_ms
     }
 }
 

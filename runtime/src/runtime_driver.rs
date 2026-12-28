@@ -1,10 +1,9 @@
 //! Runtime wrapper around `ProtocolDriver`: polling, exponential backoff, health
-//! emission, staleness checks, and shutdown coordination.
+//! emission, and shutdown coordination.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use ::time::Duration as TimeDuration;
 use core_model::{TagQuality, TagRegistry};
 use driver_common::ProtocolDriver;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -16,7 +15,7 @@ use rand::RngExt;
 use serde_json::Value as JsonValue;
 
 /// Runtime wrapper around a protocol driver, adding polling, backoff, health
-/// emission, staleness checks, and coordinated shutdown.
+/// emission, and coordinated shutdown.
 pub struct RuntimeDriver {
     /// Logical name for the driver/PLC instance (for logs and health).
     pub name: String,
@@ -40,7 +39,7 @@ pub struct RuntimeDriver {
     /// Maximum backoff (upper bound in seconds).
     max_backoff_secs: u64,
 
-    /// Shared tag registry for staleness checks and quality updates.
+    /// Shared tag registry for quality updates.
     registry: Arc<TagRegistry>,
 }
 
@@ -159,10 +158,7 @@ impl RuntimeDriver {
                                 backoff_secs = 0;
                                 debug!(driver=%name, "read_cycle succeeded");
 
-                                // Check for stale tags belonging to this PLC
-                                Self::check_stale_tags(&name, &registry);
-
-                                // Query optional health and emit if present (best-effort, non-blocking)
+                                // Emit an ok event so recovery is observable (best-effort, non-blocking).
                                 if let Some(tx) = &health_tx {
                                     let health_result = tokio::select! {
                                         result = driver.health() => result,
@@ -275,33 +271,6 @@ impl RuntimeDriver {
                     error = ?e,
                     "failed to mark tag CommLost"
                 );
-            }
-        }
-    }
-
-    /// Check all tags belonging to `plc_name` and mark any past their
-    /// configured `stale_after_ms` as `TagQuality::Stale`.
-    fn check_stale_tags(plc_name: &str, registry: &TagRegistry) {
-        use tracing::trace;
-        for def in registry.all_definitions_sorted() {
-            if def.plc_name.as_ref() != plc_name {
-                continue;
-            }
-            let timeout_ms = match def.stale_after_ms() {
-                Some(t) => t,
-                None => continue,
-            };
-            let tag = match registry.get_tag(def.id_str()) {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            let timeout = TimeDuration::milliseconds(timeout_ms as i64);
-            if tag.is_stale(timeout) {
-                // Only log and update if the tag isn't already marked Stale
-                if tag.quality != TagQuality::Stale {
-                    trace!(tag = %def.id_str(), plc = %plc_name, "marking tag stale");
-                    let _ = registry.set_tag_quality(def.id_str(), TagQuality::Stale);
-                }
             }
         }
     }
