@@ -172,59 +172,59 @@ impl FinsDriver {
     }
 
     fn build_read_groups(config: &FinsConfig) -> Vec<ReadGroup> {
-        // Precompute read groups from mappings: group contiguous addresses within each area.
+        // Precompute read groups from mappings: group contiguous addresses within each area
+        // and split only at mapping boundaries so a mapping is never split across reads.
         use std::collections::BTreeMap;
         let mut by_area: BTreeMap<u8, Vec<TagMapping>> = BTreeMap::new();
         for m in config.mappings.iter() {
             by_area.entry(m.area).or_default().push(m.clone());
         }
 
+        let max_fins_words = u64::from(config.max_words_per_request.max(1));
         let mut read_groups: Vec<ReadGroup> = Vec::new();
         for (area, mut maps) in by_area.into_iter() {
             if maps.is_empty() {
                 continue;
             }
-            maps.sort_by_key(|m| m.address);
+            maps.sort_by_key(|m| (m.address, m.bit_offset));
 
-            let mut i = 0usize;
-            while i < maps.len() {
-                let start_addr = maps[i].address;
-                let mut end_addr = maps[i].address + (maps[i].word_count as u32) - 1;
-                let mut group_mappings = vec![maps[i].clone()];
-                let mut j = i + 1;
-                while j < maps.len() {
-                    let next = &maps[j];
-                    if next.address <= end_addr + 1 {
-                        let candidate_end = next.address + (next.word_count as u32) - 1;
-                        if candidate_end > end_addr {
-                            end_addr = candidate_end;
-                        }
-                        group_mappings.push(next.clone());
-                        j += 1;
-                    } else {
-                        break;
-                    }
+            let mut chunk_mappings: Vec<TagMapping> = Vec::new();
+            let mut chunk_start = 0u32;
+            let mut chunk_end = 0u32;
+            for mapping in maps {
+                let map_start = mapping.address;
+                let map_end = map_start + u32::from(mapping.word_count.max(1)) - 1;
+                if chunk_mappings.is_empty() {
+                    chunk_start = map_start;
+                    chunk_end = map_end;
+                    chunk_mappings.push(mapping);
+                    continue;
                 }
-
-                let total_words = end_addr - start_addr + 1;
-                // Split groups into chunks that fit within max_words_per_request.
-                let max_fins_words = config.max_words_per_request.max(1);
-                let mut chunk_start = start_addr;
-                let mut remaining = total_words;
-                while remaining > 0 {
-                    let chunk_words = std::cmp::min(remaining, max_fins_words) as u16;
+                let contiguous = map_start <= chunk_end + 1;
+                let candidate_end = chunk_end.max(map_end);
+                let span = u64::from(candidate_end) - u64::from(chunk_start) + 1;
+                if contiguous && span <= max_fins_words {
+                    chunk_end = candidate_end;
+                    chunk_mappings.push(mapping);
+                } else {
                     read_groups.push(ReadGroup {
                         area,
                         start_address: chunk_start,
-                        word_count: chunk_words,
-                        mappings: group_mappings.clone(),
+                        word_count: (chunk_end - chunk_start + 1) as u16,
+                        mappings: std::mem::take(&mut chunk_mappings),
                     });
-                    let advance = chunk_words as u32;
-                    chunk_start += advance;
-                    remaining = remaining.saturating_sub(advance);
+                    chunk_start = map_start;
+                    chunk_end = map_end;
+                    chunk_mappings.push(mapping);
                 }
-
-                i = j;
+            }
+            if !chunk_mappings.is_empty() {
+                read_groups.push(ReadGroup {
+                    area,
+                    start_address: chunk_start,
+                    word_count: (chunk_end - chunk_start + 1) as u16,
+                    mappings: chunk_mappings,
+                });
             }
         }
         read_groups
@@ -627,7 +627,7 @@ impl FinsDriver {
         }
     }
 
-    fn mark_group_quality(&self, group: &ReadGroup, quality: TagQuality) {
+    fn mark_group_quality(&self, group: &ReadGroup, quality: &TagQuality) {
         for mapping in &group.mappings {
             let _ = self
                 .registry
@@ -637,7 +637,7 @@ impl FinsDriver {
 
     fn mark_unvisited_groups_non_good(&self, start_idx: usize, quality: TagQuality) {
         for group in self.read_groups.iter().skip(start_idx) {
-            self.mark_group_quality(group, quality.clone());
+            self.mark_group_quality(group, &quality);
         }
     }
 
@@ -931,6 +931,60 @@ impl FinsDriver {
                 }
             }
         }
+    }
+
+    async fn read_range_raw(
+        &self,
+        conn: &mut FinsConnection,
+        area: u8,
+        start_address: u32,
+        word_count: u16,
+        io_timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), DriverError> {
+        let sid = self.next_sid().await;
+        let params = Self::build_memory_read(area, start_address, 0, word_count);
+        let fins_frame = Self::build_fins_frame(
+            conn.client_node,
+            conn.server_node,
+            sid,
+            [0x01, 0x01],
+            &params,
+        );
+        let wrapped = Self::wrap_fins_tcp(&fins_frame);
+        Self::write_all_with_timeout(&mut conn.stream, &wrapped, io_timeout).await?;
+        let payload = Self::read_fins_tcp_frame(&mut conn.stream, io_timeout).await?;
+        let (resp_sid, end_code, data) =
+            Self::parse_fins_response(&payload, [0x01, 0x01], conn.client_node, conn.server_node)?;
+        if resp_sid != sid {
+            return Err(DriverError::Protocol(format!(
+                "SID mismatch: expected {sid}, got {resp_sid}"
+            )));
+        }
+        Ok((end_code, data))
+    }
+
+    async fn decode_mapping_from_payload(
+        &self,
+        mapping: &TagMapping,
+        chunk_start: u32,
+        payload: &[u8],
+    ) -> Result<(), DriverError> {
+        let offset_words = mapping.address.checked_sub(chunk_start).ok_or_else(|| {
+            DriverError::mapping(format!(
+                "Mapping '{}' precedes read range start {chunk_start}",
+                mapping.tag_id.as_ref()
+            ))
+        })?;
+        let off_bytes = (offset_words as usize) * 2;
+        let len_bytes = (mapping.word_count as usize) * 2;
+        let Some(slice) = payload.get(off_bytes..off_bytes + len_bytes) else {
+            return Err(DriverError::Protocol(format!(
+                "Short FINS payload for tag '{}': expected {len_bytes} bytes at offset {off_bytes}, got {} bytes",
+                mapping.tag_id.as_ref(),
+                payload.len()
+            )));
+        };
+        self.decode_and_update_tag(mapping, slice.to_vec()).await
     }
 
     /// Internal implementation of a single read/write cycle, returning the
@@ -1227,7 +1281,7 @@ impl FinsDriver {
                     Ok(conn) => maybe_conn = Some(conn),
                     Err(e) => {
                         error!(error = ?e, "Failed to reconnect for read group");
-                        self.mark_group_quality(group, TagQuality::CommLost);
+                        self.mark_group_quality(group, &TagQuality::CommLost);
                         self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
                         let _ = self
                             .send_health_event("connect_failed", Some(format!("{}", e)))
@@ -1238,136 +1292,57 @@ impl FinsDriver {
                 }
             }
             let mut conn = maybe_conn.unwrap();
-            let client_node = conn.client_node;
-            let server_node = conn.server_node;
-            let sid = self.next_sid().await;
-            let params =
-                Self::build_memory_read(group.area, group.start_address, 0, group.word_count);
-            let fins_frame =
-                Self::build_fins_frame(client_node, server_node, sid, [0x01, 0x01], &params);
-            let wrapped = Self::wrap_fins_tcp(&fins_frame);
-            if let Err(e) =
-                Self::write_all_with_timeout(&mut conn.stream, &wrapped, io_timeout).await
+            match self
+                .read_range_raw(
+                    &mut conn,
+                    group.area,
+                    group.start_address,
+                    group.word_count,
+                    io_timeout,
+                )
+                .await
             {
-                error!(error = ?e, "IO error writing FINS read group");
-                self.mark_group_quality(group, TagQuality::CommLost);
-                self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
-                let mut guard = self.conn.lock().await;
-                *guard = None;
-                first_error = Some(e);
-                break;
-            }
-
-            let payload = match Self::read_fins_tcp_frame(&mut conn.stream, io_timeout).await {
-                Ok(frame) => frame,
-                Err(e) => {
-                    error!(error = ?e, "IO error reading FINS/TCP response");
-                    self.mark_group_quality(group, TagQuality::CommLost);
-                    self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
-                    let mut guard = self.conn.lock().await;
-                    *guard = None;
-                    first_error = Some(e);
-                    break;
-                }
-            };
-            {
-                let mut guard = self.conn.lock().await;
-                *guard = Some(conn);
-            }
-
-            match Self::parse_fins_response(&payload, [0x01, 0x01], client_node, server_node) {
-                Ok((resp_sid, end_code, payload_bytes)) => {
-                    if resp_sid != sid {
-                        warn!(
-                            expected = sid,
-                            got = resp_sid,
-                            "SID mismatch on read response; dropping"
-                        );
-                        self.mark_group_quality(group, TagQuality::CommLost);
-                        self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
-                        first_error = Some(DriverError::Protocol(format!(
-                            "SID mismatch: expected {sid}, got {resp_sid}"
-                        )));
-                        break;
+                Ok((end_code, payload)) => {
+                    {
+                        let mut guard = self.conn.lock().await;
+                        *guard = Some(conn);
                     }
                     if end_code != 0 {
                         warn!(
                             end_code = end_code,
-                            "FINS read returned non-zero end code; marking tags Error"
+                            area = group.area,
+                            address = group.start_address,
+                            "FINS read returned non-zero end code; marking group tags Error"
                         );
                         let quality =
                             TagQuality::Error(format!("FINS end code: 0x{:04X}", end_code));
-                        self.mark_group_quality(group, quality.clone());
-                        self.mark_unvisited_groups_non_good(group_idx + 1, quality);
-                        first_error = Some(DriverError::Protocol(format!(
-                            "FINS end code: 0x{:04X}",
-                            end_code
-                        )));
-                        break;
-                    }
-
-                    let expected_len = (group.word_count as usize) * 2;
-                    let chunk_start = group.start_address;
-                    let chunk_end = group.start_address + (group.word_count as u32) - 1;
-                    if payload_bytes.len() < expected_len {
-                        warn!(
-                            expected = expected_len,
-                            got = payload_bytes.len(),
-                            "Short FINS read payload; marking tags Error"
-                        );
-                        let quality = TagQuality::Error("short_payload".into());
-                        self.mark_group_quality(group, quality.clone());
-                        self.mark_unvisited_groups_non_good(group_idx + 1, quality);
-                        first_error = Some(DriverError::Protocol(format!(
-                            "Short FINS read payload: expected {expected_len} bytes, got {}",
-                            payload_bytes.len()
-                        )));
-                        break;
+                        self.mark_group_quality(group, &quality);
+                        continue;
                     }
                     for mapping in &group.mappings {
-                        let map_start = mapping.address;
-                        let map_end = mapping.address + (mapping.word_count as u32) - 1;
-                        if map_end < chunk_start || map_start > chunk_end {
-                            continue;
-                        }
-                        let overlap_start = std::cmp::max(map_start, chunk_start);
-                        let overlap_end = std::cmp::min(map_end, chunk_end);
-                        let offset_words = (overlap_start - chunk_start) as usize;
-                        let len_words = (overlap_end - overlap_start + 1) as usize;
-                        let off_bytes = offset_words * 2;
-                        let len_bytes = len_words * 2;
-                        if off_bytes + len_bytes > payload_bytes.len() {
-                            warn!(tag = %mapping.tag_id, "Short payload for mapping; expected {} bytes, have {}", len_bytes, payload_bytes.len() - off_bytes);
-                            let _ = self.registry.set_tag_quality(
-                                mapping.tag_id.as_ref(),
-                                TagQuality::Error("short_payload".into()),
-                            );
-                            if first_error.is_none() {
-                                first_error = Some(DriverError::Protocol(format!(
-                                    "Short payload for tag '{}': expected {len_bytes} bytes",
-                                    mapping.tag_id.as_ref()
-                                )));
-                            }
-                            continue;
-                        }
-                        let slice = payload_bytes[off_bytes..off_bytes + len_bytes].to_vec();
-                        if let Err(e) = self.decode_and_update_tag(mapping, slice).await {
+                        if let Err(e) = self
+                            .decode_mapping_from_payload(mapping, group.start_address, &payload)
+                            .await
+                        {
                             warn!(error = %e, tag = %mapping.tag_id, "Failed to decode or update tag; marking Error");
                             let _ = self.registry.set_tag_quality(
                                 mapping.tag_id.as_ref(),
-                                TagQuality::Error(format!("decode_failed: {}", e)),
+                                TagQuality::Error(format!("decode_failed: {e}")),
                             );
-                            if first_error.is_none() {
-                                first_error = Some(e);
-                            }
                         }
                     }
                 }
                 Err(e) => {
-                    warn!(error = %e, "Failed to parse fins response; marking Error");
-                    let quality = TagQuality::Error(format!("parse_fins_resp: {}", e));
-                    self.mark_group_quality(group, quality.clone());
-                    self.mark_unvisited_groups_non_good(group_idx + 1, quality);
+                    error!(error = ?e, "FINS read range failed");
+                    {
+                        let mut guard = self.conn.lock().await;
+                        *guard = None;
+                    }
+                    self.mark_group_quality(group, &TagQuality::CommLost);
+                    self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
+                    let _ = self
+                        .send_health_event("read_error", Some(format!("{e}")))
+                        .await;
                     first_error = Some(e);
                     break;
                 }

@@ -200,23 +200,23 @@ async fn read_cycle_uses_16_byte_header_and_correct_d100_encoding() {
 
 /// #feature DRV-FINS, UA-QUALITY
 #[tokio::test]
-async fn failed_read_returns_err_and_marks_unvisited_tags_non_good() {
+async fn end_code_marks_group_error_and_continues_remaining_groups() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
 
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.expect("accept");
         perform_node_handshake(&mut socket, CLIENT_NODE, SERVER_NODE).await;
-        let (_length, frame) = read_request_frame(&mut socket).await;
-        assert_eq!(frame[4], SERVER_NODE);
-        assert_eq!(frame[7], CLIENT_NODE);
-        let sid = frame[9];
-        // 14-byte FINS error response: header + command + end code 0x1101.
+
+        let (_length, first) = read_request_frame(&mut socket).await;
+        assert_eq!(first[10..12], [0x01, 0x01]);
+        assert_eq!(first[12..18], [0x82, 0x00, 0x64, 0x00, 0x00, 0x01]);
+        let first_sid = first[9];
         let error_frame = fins_response_frame(
             0xC0,
             CLIENT_NODE,
             SERVER_NODE,
-            sid,
+            first_sid,
             [0x01, 0x01],
             0x1101,
             &[],
@@ -225,6 +225,24 @@ async fn failed_read_returns_err_and_marks_unvisited_tags_non_good() {
             .write_all(&tcp_response(&error_frame))
             .await
             .expect("write error response");
+
+        let (_length, second) = read_request_frame(&mut socket).await;
+        assert_eq!(second[10..12], [0x01, 0x01]);
+        assert_eq!(second[12..18], [0x82, 0x00, 0xC8, 0x00, 0x00, 0x01]);
+        let second_sid = second[9];
+        let good_frame = fins_response_frame(
+            0xC0,
+            CLIENT_NODE,
+            SERVER_NODE,
+            second_sid,
+            [0x01, 0x01],
+            0,
+            &[0x00, 0x2A],
+        );
+        socket
+            .write_all(&tcp_response(&good_frame))
+            .await
+            .expect("write good response");
     });
 
     let mappings = vec![
@@ -257,20 +275,65 @@ async fn failed_read_returns_err_and_marks_unvisited_tags_non_good() {
             .expect("seed good quality");
     }
 
-    let err = driver.read_cycle().await.expect_err("read cycle must fail");
-    assert!(
-        err.to_string().contains("FINS end code"),
-        "unexpected error: {err}"
-    );
+    driver.read_cycle().await.expect("end code must be local");
     server.await.expect("server task");
 
-    for id in ["a", "b"] {
-        let tag = registry.get_tag(id).expect("tag exists");
-        assert_ne!(
-            tag.quality,
-            TagQuality::Good,
-            "tag {id} should not remain Good after failed read"
-        );
+    let a = registry.get_tag("a").expect("tag a");
+    assert_eq!(a.quality, TagQuality::Error("FINS end code: 0x1101".into()));
+    let b = registry.get_tag("b").expect("tag b");
+    assert_eq!(b.quality, TagQuality::Good);
+    assert_eq!(*b.value, TagValue::UInt16(0x002A));
+}
+
+/// #feature DRV-FINS, UA-QUALITY
+#[tokio::test]
+async fn per_tag_decode_failure_does_not_fail_cycle() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        perform_node_handshake(&mut socket, CLIENT_NODE, SERVER_NODE).await;
+        // The group reads two words, but the response only carries one.
+        expect_read_and_respond(&mut socket, &[0x00, 0x2A]).await;
+    });
+
+    let mappings = vec![
+        TagMapping::new(
+            "a",
+            0x82,
+            100,
+            0,
+            1,
+            false,
+            WordOrder::ABCD,
+            TagDataType::UInt16,
+        ),
+        TagMapping::new(
+            "b",
+            0x82,
+            101,
+            0,
+            1,
+            false,
+            WordOrder::ABCD,
+            TagDataType::UInt16,
+        ),
+    ];
+    let (driver, registry) = make_driver(addr, mappings);
+
+    driver.read_cycle().await.expect("cycle continues");
+    server.await.expect("server task");
+
+    let a = registry.get_tag("a").expect("tag a");
+    assert_eq!(a.quality, TagQuality::Good);
+    assert_eq!(*a.value, TagValue::UInt16(0x002A));
+    match &registry.get_tag("b").expect("tag b").quality {
+        TagQuality::Error(msg) => assert!(
+            msg.contains("decode_failed"),
+            "unexpected decode error: {msg}"
+        ),
+        other => panic!("expected Error quality for tag b, got {other:?}"),
     }
 }
 
