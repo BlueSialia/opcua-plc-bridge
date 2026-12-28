@@ -1218,10 +1218,6 @@ impl FinsDriver {
                                 continue;
                             }
                         };
-                        {
-                            let mut guard = self.conn.lock().await;
-                            *guard = Some(conn);
-                        }
                         match Self::parse_fins_response(
                             &payload,
                             [0x01, 0x02],
@@ -1233,7 +1229,7 @@ impl FinsDriver {
                                     warn!(
                                         expected = sid,
                                         got = resp_sid,
-                                        "SID mismatch on write response; dropping"
+                                        "SID mismatch on write response; dropping connection"
                                     );
                                     let _ = self.registry.set_tag_quality(
                                         mapping.tag_id.as_ref(),
@@ -1243,6 +1239,10 @@ impl FinsDriver {
                                         let _ = reply.send(Err("SID mismatch".to_string()));
                                     }
                                     continue;
+                                }
+                                {
+                                    let mut guard = self.conn.lock().await;
+                                    *guard = Some(conn);
                                 }
                                 if end_code != 0 {
                                     warn!(end_code = end_code, "FINS write returned error code");
@@ -1273,7 +1273,7 @@ impl FinsDriver {
                                 }
                             }
                             Err(e) => {
-                                warn!(error = %e, "Failed to parse write response; marking Error");
+                                warn!(error = %e, "Failed to parse write response; dropping connection and marking Error");
                                 let _ = self.registry.set_tag_quality(
                                     mapping.tag_id.as_ref(),
                                     TagQuality::Error(format!("parse_write_resp: {}", e)),

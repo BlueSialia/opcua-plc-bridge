@@ -516,6 +516,67 @@ async fn global_end_code_split_requests_are_bounded() {
     }
 }
 
+/// #feature DRV-FINS, UA-WRITE
+#[tokio::test]
+async fn malformed_write_response_drops_cached_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.expect("accept first");
+        perform_node_handshake(&mut first, CLIENT_NODE, SERVER_NODE).await;
+        let (_length, frame) = read_request_frame(&mut first).await;
+        assert_eq!(frame[10..12], [0x01, 0x02]);
+        let sid = frame[9];
+        let malformed =
+            fins_response_frame(0xC0, CLIENT_NODE, SERVER_NODE, sid, [0x01, 0x09], 0, &[]);
+        first
+            .write_all(&tcp_response(&malformed))
+            .await
+            .expect("malformed response");
+        drop(first);
+
+        let (mut second, _) = listener.accept().await.expect("accept second");
+        perform_node_handshake(&mut second, CLIENT_NODE, SERVER_NODE).await;
+        expect_read_and_respond(&mut second, &[0x00, 0x2A]).await;
+    });
+
+    let mapping = TagMapping::new(
+        "tag",
+        0x82,
+        100,
+        0,
+        1,
+        true,
+        WordOrder::ABCD,
+        TagDataType::UInt16,
+    );
+    let (driver, registry) = make_driver(addr, vec![mapping]);
+    let (reply_tx, reply_rx) = oneshot::channel();
+    driver
+        .write_sender()
+        .send(WriteRequest::new("tag", TagValue::UInt16(7)).with_reply(reply_tx))
+        .await
+        .expect("enqueue write");
+
+    driver
+        .read_cycle()
+        .await
+        .expect("cycle reconnects after malformed write response");
+    server.await.expect("server task");
+
+    let reply = reply_rx.await.expect("write reply");
+    assert!(
+        reply
+            .expect_err("malformed response must fail write")
+            .contains("Parse error"),
+        "unexpected write failure"
+    );
+    let tag = registry.get_tag("tag").expect("tag");
+    assert_eq!(tag.quality, TagQuality::Good);
+    assert_eq!(*tag.value, TagValue::UInt16(0x002A));
+}
+
 /// #feature DRV-FINS, UA-QUALITY
 #[tokio::test]
 async fn stalled_handshake_returns_bounded_timeout_and_marks_tags_non_good() {
