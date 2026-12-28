@@ -1116,3 +1116,124 @@ async fn illegal_function_and_global_address_failures_have_bounded_requests() {
         );
     }
 }
+
+/// #feature DRV-MODBUS, UA-WRITE
+#[tokio::test]
+async fn write_coil_and_read_back() {
+    let server = TestModbusServer::new();
+    let (addr, _jh) = spawn_test_server(&server).await;
+    let mapping = ModbusMapping::new(
+        "coil",
+        5,
+        1,
+        ModbusFunction::Coils,
+        TagDataType::Bool,
+        0,
+        true,
+        WordOrder::ABCD,
+    );
+    let registry = make_registry(&[("coil", TagDataType::Bool)]);
+    let driver = make_driver(addr, 1, vec![mapping], registry.clone());
+
+    let (write_res, read_res) = tokio::join!(
+        driver.submit_write("coil", TagValue::Bool(true)),
+        driver.run_read_cycle_impl(),
+    );
+    write_res.expect("write ok");
+    read_res.expect("read cycle");
+
+    assert_eq!(server.coils.read().await.get(&5), Some(&true));
+    let tag = registry.get_tag("coil").expect("coil tag");
+    assert_eq!(*tag.value, TagValue::Bool(true));
+    assert_eq!(tag.quality, TagQuality::Good);
+
+    let (write_res, read_res) = tokio::join!(
+        driver.submit_write("coil", TagValue::Bool(false)),
+        driver.run_read_cycle_impl(),
+    );
+    write_res.expect("second write ok");
+    read_res.expect("second read cycle");
+    assert_eq!(server.coils.read().await.get(&5), Some(&false));
+    assert_eq!(
+        *registry.get_tag("coil").unwrap().value,
+        TagValue::Bool(false)
+    );
+}
+
+/// #feature DRV-MODBUS, UA-WRITE
+#[tokio::test]
+async fn bool_bits_in_same_holding_register_read_and_write_preserve_other_bits() {
+    let server = TestModbusServer::new();
+    server.set_holding(10, 0x0008).await;
+    let (addr, _jh) = spawn_test_server(&server).await;
+
+    let mappings = vec![
+        ModbusMapping::new(
+            "bit1",
+            10,
+            1,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::Bool,
+            1,
+            true,
+            WordOrder::ABCD,
+        ),
+        ModbusMapping::new(
+            "bit2",
+            10,
+            1,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::Bool,
+            2,
+            true,
+            WordOrder::ABCD,
+        ),
+    ];
+    let registry = make_registry(&[("bit1", TagDataType::Bool), ("bit2", TagDataType::Bool)]);
+    let driver = make_driver(addr, 1, mappings, registry.clone());
+    driver
+        .validate()
+        .expect("distinct Bool bits may share a word");
+
+    driver.run_read_cycle_impl().await.expect("initial read");
+    assert_eq!(
+        *registry.get_tag("bit1").unwrap().value,
+        TagValue::Bool(false)
+    );
+    assert_eq!(
+        *registry.get_tag("bit2").unwrap().value,
+        TagValue::Bool(false)
+    );
+
+    let (write_res, read_res) = tokio::join!(
+        driver.submit_write("bit1", TagValue::Bool(true)),
+        driver.run_read_cycle_impl(),
+    );
+    write_res.expect("bit1 write ok");
+    read_res.expect("read cycle after bit1");
+    assert_eq!(server.holding.read().await.get(&10), Some(&0x000A));
+
+    let (write_res, read_res) = tokio::join!(
+        driver.submit_write("bit2", TagValue::Bool(true)),
+        driver.run_read_cycle_impl(),
+    );
+    write_res.expect("bit2 write ok");
+    read_res.expect("read cycle after bit2");
+    assert_eq!(server.holding.read().await.get(&10), Some(&0x000E));
+    assert_eq!(
+        *registry.get_tag("bit1").unwrap().value,
+        TagValue::Bool(true)
+    );
+    assert_eq!(
+        *registry.get_tag("bit2").unwrap().value,
+        TagValue::Bool(true)
+    );
+
+    let (write_res, read_res) = tokio::join!(
+        driver.submit_write("bit1", TagValue::Bool(false)),
+        driver.run_read_cycle_impl(),
+    );
+    write_res.expect("bit1 clear ok");
+    read_res.expect("read cycle after clear");
+    assert_eq!(server.holding.read().await.get(&10), Some(&0x000C));
+}

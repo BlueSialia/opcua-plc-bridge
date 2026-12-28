@@ -266,6 +266,42 @@ impl ModbusDriver {
         }
     }
 
+    async fn connect_for_write(
+        &self,
+        mapping: &ModbusMapping,
+        req: &mut WriteRequest,
+    ) -> Result<ClientContext, DriverError> {
+        match self.acquire_client().await {
+            Ok(ctx) => Ok(ctx),
+            Err(e) => {
+                error!(error = ?e, "Failed to reconnect for write");
+                let _ = self
+                    .registry
+                    .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
+                if let Some(reply) = req.take_reply() {
+                    let _ = reply.send(Err(format!("Reconnect failed: {e}")));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn complete_write(
+        &self,
+        mapping: &ModbusMapping,
+        req: &mut WriteRequest,
+        ctx: ClientContext,
+        outcome: IoOutcome<()>,
+    ) -> Result<(), DriverError> {
+        match self.finish_write_outcome(mapping, req, outcome).await {
+            Some(err) => Err(err),
+            None => {
+                self.restore_client(ctx).await;
+                Ok(())
+            }
+        }
+    }
+
     /// Apply write success/error handling and return a cycle-fatal error if the
     /// connection should be dropped and the poll cycle aborted.
     async fn finish_write_outcome(
@@ -670,7 +706,8 @@ impl ModbusDriver {
             }
             let contiguous = map_start <= chunk_end + 1;
             let candidate_end = chunk_end.max(map_end);
-            if contiguous && candidate_end - chunk_start + 1 <= max {
+            let span = candidate_end - chunk_start + 1;
+            if contiguous && span <= max {
                 chunk_end = candidate_end;
                 current.push(mapping);
             } else {
@@ -715,7 +752,7 @@ impl ModbusDriver {
             let mut rx = self.write_rx.lock().await;
             for _ in 0..64 {
                 match rx.try_recv() {
-                    Ok(req) => {
+                    Ok(mut req) => {
                         debug!(tag=%req.tag_id, value=?req.value, "Processing queued write");
                         // Find mapping for this tag (clone to own)
                         let mapping = match self
@@ -727,7 +764,7 @@ impl ModbusDriver {
                             Some(m) => m.clone(),
                             None => {
                                 warn!(tag = %req.tag_id, "Write for unknown tag_id");
-                                if let Some(reply) = req.reply {
+                                if let Some(reply) = req.take_reply() {
                                     let _ = reply.send(Err("Unknown tag mapping".to_string()));
                                 }
                                 continue;
@@ -735,30 +772,151 @@ impl ModbusDriver {
                         };
                         if !mapping.writable {
                             warn!(tag = %req.tag_id, "Attempt to write non-writable tag ignored");
-                            if let Some(reply) = req.reply {
+                            if let Some(reply) = req.take_reply() {
                                 let _ = reply.send(Err("Tag not writable".to_string()));
                             }
                             continue;
                         }
-
-                        // Convert TagValue to registers (u16 words) using standard ordering
-                        let words = match crate::driver::tagvalue_to_registers(&req.value) {
-                            Ok(w) => w,
-                            Err(e) => {
-                                warn!(error = %e, "Failed to convert TagValue to registers for write");
-                                let _ = self
-                                    .registry
-                                    .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
-                                if let Some(reply) = req.reply {
-                                    let _ = reply.send(Err(format!("Conversion error: {}", e)));
-                                }
-                                continue;
+                        if Self::write_abandoned(&req) {
+                            debug!(tag = %mapping.tag_id, "Discarding abandoned or expired Modbus write before reconnect");
+                            if let Some(reply) = req.take_reply()
+                                && !reply.is_closed()
+                            {
+                                let _ = reply
+                                    .send(Err("Write expired before transmission".to_string()));
                             }
-                        };
+                            continue;
+                        }
 
-                        // Only implement HoldingRegisters write here (others would require different functions)
+                        let io_timeout = Duration::from_millis(self.config.io_timeout_ms);
                         match mapping.function {
+                            ModbusFunction::Coils => {
+                                if let Err(e) =
+                                    Self::validate_write_words(&mapping, &req.value, &[0])
+                                {
+                                    warn!(tag = %mapping.tag_id, error = %e, "Rejecting invalid Modbus coil write");
+                                    let _ = self.registry.set_tag_quality(
+                                        mapping.tag_id.as_ref(),
+                                        TagQuality::ConfigError,
+                                    );
+                                    if let Some(reply) = req.take_reply() {
+                                        let _ = reply.send(Err(e.to_string()));
+                                    }
+                                    continue;
+                                }
+                                let bit = match &req.value {
+                                    TagValue::Bool(bit) => *bit,
+                                    _ => continue,
+                                };
+                                let mut ctx = match self.connect_for_write(&mapping, &mut req).await
+                                {
+                                    Ok(ctx) => ctx,
+                                    Err(e) => return Err(e),
+                                };
+                                if Self::write_abandoned(&req) {
+                                    debug!(tag = %mapping.tag_id, "Discarding abandoned or expired Modbus write before I/O");
+                                    self.restore_client(ctx).await;
+                                    if let Some(reply) = req.take_reply()
+                                        && !reply.is_closed()
+                                    {
+                                        let _ = reply.send(Err(
+                                            "Write expired before transmission".to_string(),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                let outcome =
+                                    Self::write_coil_io(&mut ctx, mapping.address, bit, io_timeout)
+                                        .await;
+                                self.complete_write(&mapping, &mut req, ctx, outcome)
+                                    .await?;
+                            }
+                            ModbusFunction::HoldingRegisters
+                                if mapping.data_type == TagDataType::Bool =>
+                            {
+                                if let Err(e) =
+                                    Self::validate_write_words(&mapping, &req.value, &[0])
+                                {
+                                    warn!(tag = %mapping.tag_id, error = %e, "Rejecting invalid Modbus boolean write");
+                                    let _ = self.registry.set_tag_quality(
+                                        mapping.tag_id.as_ref(),
+                                        TagQuality::ConfigError,
+                                    );
+                                    if let Some(reply) = req.take_reply() {
+                                        let _ = reply.send(Err(e.to_string()));
+                                    }
+                                    continue;
+                                }
+                                let bit = match &req.value {
+                                    TagValue::Bool(bit) => *bit,
+                                    _ => continue,
+                                };
+                                let mut ctx = match self.connect_for_write(&mapping, &mut req).await
+                                {
+                                    Ok(ctx) => ctx,
+                                    Err(e) => return Err(e),
+                                };
+                                if Self::write_abandoned(&req) {
+                                    debug!(tag = %mapping.tag_id, "Discarding abandoned or expired Modbus write before I/O");
+                                    self.restore_client(ctx).await;
+                                    if let Some(reply) = req.take_reply()
+                                        && !reply.is_closed()
+                                    {
+                                        let _ = reply.send(Err(
+                                            "Write expired before transmission".to_string(),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                match Self::read_holding_word_io(
+                                    &mut ctx,
+                                    mapping.address,
+                                    io_timeout,
+                                )
+                                .await
+                                {
+                                    IoOutcome::Ok(current) => {
+                                        let mask = 1u16 << mapping.bit_offset;
+                                        let next =
+                                            if bit { current | mask } else { current & !mask };
+                                        let outcome = Self::write_registers_io(
+                                            &mut ctx,
+                                            mapping.address,
+                                            &[next],
+                                            io_timeout,
+                                        )
+                                        .await;
+                                        self.complete_write(&mapping, &mut req, ctx, outcome)
+                                            .await?;
+                                    }
+                                    failure => {
+                                        self.complete_write(
+                                            &mapping,
+                                            &mut req,
+                                            ctx,
+                                            failure.into_unit(),
+                                        )
+                                        .await?;
+                                    }
+                                }
+                            }
                             ModbusFunction::HoldingRegisters => {
+                                // Convert TagValue to registers (u16 words) using standard ordering
+                                let words = match crate::driver::tagvalue_to_registers(&req.value) {
+                                    Ok(w) => w,
+                                    Err(e) => {
+                                        warn!(error = %e, "Failed to convert TagValue to registers for write");
+                                        let _ = self.registry.set_tag_quality(
+                                            mapping.tag_id.as_ref(),
+                                            TagQuality::CommLost,
+                                        );
+                                        if let Some(reply) = req.take_reply() {
+                                            let _ =
+                                                reply.send(Err(format!("Conversion error: {}", e)));
+                                        }
+                                        continue;
+                                    }
+                                };
                                 // Prepare bytes from standard words, apply byte-ordering per mapping, then re-split to words
                                 let mut tx_bytes = Vec::with_capacity(words.len() * 2);
                                 for w in &words {
@@ -776,7 +934,7 @@ impl ModbusDriver {
                                         mapping.tag_id.as_ref(),
                                         TagQuality::CommLost,
                                     );
-                                    if let Some(reply) = req.reply {
+                                    if let Some(reply) = req.take_reply() {
                                         let _ = reply
                                             .send(Err("Ordered bytes length not even".to_string()));
                                     }
@@ -796,64 +954,20 @@ impl ModbusDriver {
                                         mapping.tag_id.as_ref(),
                                         TagQuality::ConfigError,
                                     );
-                                    if let Some(reply) = req.reply {
+                                    if let Some(reply) = req.take_reply() {
                                         let _ = reply.send(Err(e.to_string()));
                                     }
                                     continue;
                                 }
-                                if req
-                                    .deadline
-                                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-                                    || req.reply.as_ref().is_some_and(|reply| reply.is_closed())
+                                let mut ctx = match self.connect_for_write(&mapping, &mut req).await
                                 {
-                                    debug!(tag = %mapping.tag_id, "Discarding abandoned or expired Modbus write before reconnect");
-                                    if let Some(reply) = req.reply
-                                        && !reply.is_closed()
-                                    {
-                                        let _ = reply.send(Err(
-                                            "Write expired before transmission".to_string(),
-                                        ));
-                                    }
-                                    continue;
-                                }
-
-                                // take the persistent context out of the mutex (or reconnect)
-                                let mut ctx_owned = {
-                                    let mut guard = self.client.lock().await;
-                                    guard.take()
+                                    Ok(ctx) => ctx,
+                                    Err(e) => return Err(e),
                                 };
-                                if ctx_owned.is_none() {
-                                    match self.connect_with_backoff().await {
-                                        Ok(c) => ctx_owned = Some(c),
-                                        Err(e) => {
-                                            error!(error = ?e, "Failed to reconnect for write");
-                                            let _ = self.registry.set_tag_quality(
-                                                mapping.tag_id.as_ref(),
-                                                TagQuality::CommLost,
-                                            );
-                                            if let Some(reply) = req.reply {
-                                                let _ = reply
-                                                    .send(Err(format!("Reconnect failed: {}", e)));
-                                            }
-                                            let mut guard_back = self.client.lock().await;
-                                            *guard_back = None;
-                                            return Err(DriverError::Io(std::io::Error::other(
-                                                "Reconnect failed during write",
-                                            )));
-                                        }
-                                    }
-                                }
-                                let mut ctx = ctx_owned.unwrap();
-                                if req
-                                    .deadline
-                                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
-                                    || req.reply.as_ref().is_some_and(|reply| reply.is_closed())
-                                {
+                                if Self::write_abandoned(&req) {
                                     debug!(tag = %mapping.tag_id, "Discarding abandoned or expired Modbus write before I/O");
-                                    let mut guard_back = self.client.lock().await;
-                                    *guard_back = Some(ctx);
-                                    drop(guard_back);
-                                    if let Some(reply) = req.reply
+                                    self.restore_client(ctx).await;
+                                    if let Some(reply) = req.take_reply()
                                         && !reply.is_closed()
                                     {
                                         let _ = reply.send(Err(
@@ -862,107 +976,22 @@ impl ModbusDriver {
                                     }
                                     continue;
                                 }
-
-                                // Perform the write with timeout
-                                let write_res = time::timeout(
-                                    Duration::from_millis(self.config.io_timeout_ms),
-                                    ctx.write_multiple_registers(mapping.address, &ordered_words),
+                                let outcome = Self::write_registers_io(
+                                    &mut ctx,
+                                    mapping.address,
+                                    &ordered_words,
+                                    io_timeout,
                                 )
                                 .await;
-
-                                // put context back into the persistent slot so it can be reused
-                                {
-                                    let mut guard_back = self.client.lock().await;
-                                    *guard_back = Some(ctx);
-                                }
-
-                                match write_res {
-                                    Ok(Ok(Ok(()))) => {
-                                        // On success: update registry with the requested value (authoritative path)
-                                        let source_ts = OffsetDateTime::now_utc();
-                                        let _ = self.registry.update_tag_value(
-                                            mapping.tag_id.as_ref(),
-                                            req.value.clone(),
-                                            TagQuality::Good,
-                                            source_ts,
-                                        );
-                                        if let Some(reply) = req.reply {
-                                            let _ = reply.send(Ok(()));
-                                        }
-                                    }
-                                    Ok(Ok(Err(e))) => {
-                                        let emsg = format!("{:?}", e);
-                                        error!(error = ?e, "Modbus write failed for {}", mapping.tag_id);
-                                        if emsg.contains("Illegal")
-                                            || emsg.contains("Address")
-                                            || emsg.contains("IllegalDataAddress")
-                                        {
-                                            let _ = self.registry.set_tag_quality(
-                                                mapping.tag_id.as_ref(),
-                                                TagQuality::ConfigError,
-                                            );
-                                            if let Some(reply) = req.reply {
-                                                let _ = reply.send(Err(format!(
-                                                    "Modbus exception: {}",
-                                                    emsg
-                                                )));
-                                            }
-                                            continue;
-                                        } else {
-                                            let _ = self.registry.set_tag_quality(
-                                                mapping.tag_id.as_ref(),
-                                                TagQuality::CommLost,
-                                            );
-                                            if let Some(reply) = req.reply {
-                                                let _ = reply
-                                                    .send(Err(format!("Modbus error: {}", emsg)));
-                                            }
-                                            let _ = self
-                                                .send_health_event(
-                                                    "write_error",
-                                                    Some(emsg.clone()),
-                                                )
-                                                .await;
-                                            let mut guard = self.client.lock().await;
-                                            *guard = None;
-                                            return Err(DriverError::Modbus(emsg));
-                                        }
-                                    }
-                                    Ok(Err(transport)) => {
-                                        let emsg = format!("Transport: {}", transport);
-                                        error!(error = %transport, "Modbus transport error for {}", mapping.tag_id);
-                                        let _ = self.registry.set_tag_quality(
-                                            mapping.tag_id.as_ref(),
-                                            TagQuality::CommLost,
-                                        );
-                                        if let Some(reply) = req.reply {
-                                            let _ = reply.send(Err(emsg.clone()));
-                                        }
-                                        let mut guard = self.client.lock().await;
-                                        *guard = None;
-                                        return Err(DriverError::Modbus(emsg));
-                                    }
-                                    Err(_) => {
-                                        warn!("Modbus write timed out for {}", mapping.tag_id);
-                                        let _ = self.registry.set_tag_quality(
-                                            mapping.tag_id.as_ref(),
-                                            TagQuality::CommLost,
-                                        );
-                                        if let Some(reply) = req.reply {
-                                            let _ = reply.send(Err("Timeout".to_string()));
-                                        }
-                                        let mut guard = self.client.lock().await;
-                                        *guard = None;
-                                        return Err(DriverError::Timeout);
-                                    }
-                                }
+                                self.complete_write(&mapping, &mut req, ctx, outcome)
+                                    .await?;
                             }
                             _ => {
                                 warn!(tag = %mapping.tag_id, "Write requested for unsupported Modbus function");
                                 let _ = self
                                     .registry
                                     .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
-                                if let Some(reply) = req.reply {
+                                if let Some(reply) = req.take_reply() {
                                     let _ =
                                         reply.send(Err("Unsupported write function".to_string()));
                                 }
