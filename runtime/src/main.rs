@@ -182,13 +182,9 @@ fn build_opcua_config(
     OpcUaConfig {
         bind_addr: opcua_cfg.bind_addr.clone(),
         port: opcua_cfg.port,
-        application_name: opcua_cfg.application_name.clone(),
-        application_uri: opcua_cfg.application_uri.clone(),
         namespace_uri: opcua_cfg.namespace_uri.clone(),
         anonymous_enabled: opcua_cfg.anonymous_enabled,
         username_password_enabled: opcua_cfg.username_password_enabled,
-        max_sessions: opcua_cfg.max_sessions,
-        max_subscriptions: opcua_cfg.max_subscriptions,
         write_mode,
         write_confirm_timeout_ms,
         write_queue_capacity,

@@ -12,13 +12,7 @@
 [opcua]
 bind_addr = "0.0.0.0"
 port = 4840
-application_name = "OPC UA PLC bridge"
-application_uri = "urn:opcua:plc:bridge"
 namespace_uri = "urn:opcua:plc:bridge:ns"
-
-# Client session limits
-max_sessions = 100
-max_subscriptions = 1000
 
 # Authentication
 anonymous_enabled = true

@@ -34,8 +34,6 @@ pub struct RuntimeConfig {
 pub struct OpcUaConfig {
     pub bind_addr: String,
     pub port: u16,
-    pub application_name: String,
-    pub application_uri: String,
     pub namespace_uri: String,
 
     #[serde(default = "default_true")]
@@ -43,12 +41,6 @@ pub struct OpcUaConfig {
 
     #[serde(default)]
     pub username_password_enabled: bool,
-
-    #[serde(default = "default_u32_100")]
-    pub max_sessions: u32,
-
-    #[serde(default = "default_u32_1000")]
-    pub max_subscriptions: u32,
 
     /// Write acknowledgement mode: "QueuedAck" or "ConfirmedAck".
     /// Must be one of the two recognized strings; unknown values cause
@@ -89,12 +81,6 @@ pub struct OpcUaConfig {
 
 fn default_true() -> bool {
     true
-}
-fn default_u32_100() -> u32 {
-    100
-}
-fn default_u32_1000() -> u32 {
-    1000
 }
 
 /// PLC configuration block.

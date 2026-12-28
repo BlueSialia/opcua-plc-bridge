@@ -559,8 +559,8 @@ pub fn start_native_server(
 
     let join_handle = tokio::spawn(async move {
         info!(
-            "Starting native open62541 OPC UA server on {}:{} (app_name={})",
-            cfg_clone.bind_addr, cfg_clone.port, cfg_clone.application_name
+            "Starting native open62541 OPC UA server on {}:{}",
+            cfg_clone.bind_addr, cfg_clone.port
         );
 
         let runner_handle = tokio::task::spawn_blocking(move || {

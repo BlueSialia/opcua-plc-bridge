@@ -129,12 +129,6 @@ pub struct OpcUaConfig {
     /// TCP port for the OPC UA endpoint (default 4840).
     pub port: u16,
 
-    /// Human-friendly application name (displayed to clients and in logs).
-    pub application_name: String,
-
-    /// Application URI (unique identifier for the server).
-    pub application_uri: String,
-
     /// Namespace URI used when creating nodes in the server namespace.
     pub namespace_uri: String,
 
@@ -145,12 +139,6 @@ pub struct OpcUaConfig {
 
     /// Allow username/password authentication (basic phase-1 support).
     pub username_password_enabled: bool,
-
-    /// Maximum concurrent sessions the server will allow.
-    pub max_sessions: u32,
-
-    /// Maximum concurrent subscriptions allowed by the server.
-    pub max_subscriptions: u32,
 
     /// Write acknowledgement mode (queued vs asynchronously confirmed).
     #[serde(default)]
@@ -190,13 +178,9 @@ impl OpcUaConfig {
         Self {
             bind_addr: "0.0.0.0".to_string(),
             port: 4840,
-            application_name: "opcua-plc-bridge".to_string(),
-            application_uri: "urn:opcua:plc:bridge".to_string(),
             namespace_uri: "urn:opcua:plc:bridge:ns".to_string(),
             anonymous_enabled: true,
             username_password_enabled: false,
-            max_sessions: 100,
-            max_subscriptions: 1000,
             write_mode: WriteMode::ConfirmedAck,
             write_confirm_timeout_ms: default_write_confirm_timeout_ms(),
             write_queue_capacity: default_write_queue_capacity(),
@@ -231,12 +215,6 @@ impl OpcUaConfig {
     /// port ranges. It returns `Ok(())` for valid configurations or a
     /// `ConfigError` describing the problem.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.application_name.trim().is_empty() {
-            return Err(ConfigError::MissingField("application_name".into()));
-        }
-        if self.application_uri.trim().is_empty() {
-            return Err(ConfigError::MissingField("application_uri".into()));
-        }
         if self.namespace_uri.trim().is_empty() {
             return Err(ConfigError::MissingField("namespace_uri".into()));
         }
@@ -359,12 +337,12 @@ mod tests {
     #[test]
     fn empty_strings_rejected() {
         let mut cfg = OpcUaConfig::default_local();
-        cfg.application_uri = "".into();
+        cfg.namespace_uri = "".into();
         let err = cfg
             .validate()
-            .expect_err("empty application_uri should be invalid");
+            .expect_err("empty namespace_uri should be invalid");
         match err {
-            ConfigError::MissingField(ref s) if s == "application_uri" => {}
+            ConfigError::MissingField(ref s) if s == "namespace_uri" => {}
             other => panic!("unexpected error: {:?}", other),
         }
     }

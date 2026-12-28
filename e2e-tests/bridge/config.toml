@@ -9,8 +9,6 @@
 [opcua]
 bind_addr = "0.0.0.0"
 port = 4840
-application_name = "opcua-plc-bridge-e2e"
-application_uri = "urn:opcua-plc-bridge:e2e"
 namespace_uri = "urn:opcua-plc-bridge:e2e"
 anonymous_enabled = true
 username_password_enabled = false
