@@ -756,3 +756,183 @@ async fn illegal_address_exception_is_classified_as_config_error() {
         TagQuality::ConfigError
     );
 }
+
+/// #feature DRV-MODBUS, UA-READ
+#[tokio::test]
+async fn reads_adjacent_coil_mappings_independently() {
+    let server = TestModbusServer::new();
+    {
+        let mut coils = server.coils.write().await;
+        coils.insert(10, true);
+        coils.insert(11, false);
+        coils.insert(12, true);
+    }
+    let (addr, _jh) = spawn_test_server(&server).await;
+
+    let mappings = (0..3)
+        .map(|offset| {
+            ModbusMapping::new(
+                format!("coil{offset}"),
+                10 + offset,
+                1,
+                ModbusFunction::Coils,
+                TagDataType::Bool,
+                0,
+                false,
+                WordOrder::ABCD,
+            )
+        })
+        .collect();
+    let registry = make_registry(&[
+        ("coil0", TagDataType::Bool),
+        ("coil1", TagDataType::Bool),
+        ("coil2", TagDataType::Bool),
+    ]);
+    let driver = make_driver(addr, 1, mappings, registry.clone());
+
+    driver.run_read_cycle_impl().await.expect("read cycle");
+
+    assert_eq!(
+        *registry.get_tag("coil0").unwrap().value,
+        TagValue::Bool(true)
+    );
+    assert_eq!(
+        *registry.get_tag("coil1").unwrap().value,
+        TagValue::Bool(false)
+    );
+    assert_eq!(
+        *registry.get_tag("coil2").unwrap().value,
+        TagValue::Bool(true)
+    );
+}
+
+/// #feature DRV-MODBUS, UA-READ
+#[tokio::test]
+async fn multi_word_mapping_is_not_split_across_read_chunks() {
+    let server = TestModbusServer::new();
+    server.set_holding_u32(124, 0x1234_5678).await;
+    let (addr, _jh) = spawn_test_server(&server).await;
+
+    let mappings = vec![
+        ModbusMapping::new(
+            "text",
+            0,
+            124,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::String,
+            0,
+            false,
+            WordOrder::ABCD,
+        ),
+        ModbusMapping::new(
+            "u32",
+            124,
+            2,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::UInt32,
+            0,
+            false,
+            WordOrder::ABCD,
+        ),
+    ];
+    let registry = make_registry(&[("text", TagDataType::String), ("u32", TagDataType::UInt32)]);
+    let driver = make_driver(addr, 1, mappings, registry.clone());
+
+    driver.run_read_cycle_impl().await.expect("read cycle");
+
+    let tag = registry.get_tag("u32").expect("u32 tag");
+    assert_eq!(*tag.value, TagValue::UInt32(0x1234_5678));
+    assert_eq!(tag.quality, TagQuality::Good);
+}
+
+/// #feature DRV-MODBUS
+#[test]
+fn validate_rejects_out_of_range_and_excessive_mappings() {
+    let registry = make_registry(&[
+        ("s", TagDataType::String),
+        ("u32", TagDataType::UInt32),
+        ("u16", TagDataType::UInt16),
+        ("b", TagDataType::Bool),
+    ]);
+    let endpoint = "127.0.0.1:502".parse().unwrap();
+    let check = |unit_id: u8, mapping: ModbusMapping| {
+        let cfg = ModbusConfig::new("test", endpoint, unit_id, vec![mapping]);
+        ModbusDriver::new(cfg, registry.clone()).validate()
+    };
+
+    let valid = ModbusMapping::new(
+        "u16",
+        0,
+        1,
+        ModbusFunction::HoldingRegisters,
+        TagDataType::UInt16,
+        0,
+        false,
+        WordOrder::ABCD,
+    );
+    assert!(
+        check(0, valid.clone()).is_err(),
+        "unit_id 0 must be rejected"
+    );
+    assert!(check(1, valid).is_ok());
+
+    let overflowing = ModbusMapping::new(
+        "u32",
+        u16::MAX,
+        2,
+        ModbusFunction::HoldingRegisters,
+        TagDataType::UInt32,
+        0,
+        false,
+        WordOrder::ABCD,
+    );
+    assert!(check(1, overflowing).is_err());
+
+    let too_many_registers = ModbusMapping::new(
+        "s",
+        0,
+        126,
+        ModbusFunction::HoldingRegisters,
+        TagDataType::String,
+        0,
+        false,
+        WordOrder::ABCD,
+    );
+    assert!(check(1, too_many_registers).is_err());
+
+    let too_many_coils = ModbusMapping::new(
+        "b",
+        0,
+        2001,
+        ModbusFunction::Coils,
+        TagDataType::Bool,
+        0,
+        false,
+        WordOrder::ABCD,
+    );
+    assert!(check(1, too_many_coils).is_err());
+
+    let writable_string_too_wide = ModbusMapping::new(
+        "s",
+        0,
+        124,
+        ModbusFunction::HoldingRegisters,
+        TagDataType::String,
+        0,
+        true,
+        WordOrder::ABCD,
+    );
+    assert!(check(1, writable_string_too_wide).is_err());
+
+    let bool_with_two_registers = ModbusMapping::new(
+        "b",
+        0,
+        2,
+        ModbusFunction::HoldingRegisters,
+        TagDataType::Bool,
+        0,
+        false,
+        WordOrder::ABCD,
+    );
+    assert!(check(1, bool_with_two_registers).is_err());
+}

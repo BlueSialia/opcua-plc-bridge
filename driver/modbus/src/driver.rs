@@ -399,8 +399,14 @@ impl ModbusDriver {
     ) {
         match payload {
             ReadPayload::Coils(bits) => {
-                let bit_index = (mapping.address as u32 - base_start as u32) as usize;
-                let Some(&bit) = bits.get(bit_index) else {
+                let Some(bit_index) = mapping.address.checked_sub(base_start) else {
+                    warn!(tag = %mapping.tag_id, "Mapping address precedes coil read chunk");
+                    let _ = self
+                        .registry
+                        .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::ConfigError);
+                    return;
+                };
+                let Some(&bit) = bits.get(usize::from(bit_index)) else {
                     warn!(tag = %mapping.tag_id, "Short coil payload for mapping");
                     let _ = self
                         .registry
@@ -424,8 +430,14 @@ impl ModbusDriver {
                 );
             }
             ReadPayload::Registers(raw_bytes) => {
-                let offset_words = (mapping.address as u32 - base_start as u32) as usize;
-                let off_bytes = offset_words * 2;
+                let Some(offset_words) = mapping.address.checked_sub(base_start) else {
+                    warn!(tag = %mapping.tag_id, "Mapping address precedes register read chunk");
+                    let _ = self
+                        .registry
+                        .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::ConfigError);
+                    return;
+                };
+                let off_bytes = usize::from(offset_words) * 2;
                 let len_bytes = mapping.quantity as usize * 2;
                 if off_bytes + len_bytes > raw_bytes.len() {
                     warn!(
@@ -635,6 +647,53 @@ impl ModbusDriver {
             )));
         }
         Ok(())
+    }
+
+    /// Group mappings into protocol-safe read chunks without splitting a single
+    /// mapping across chunk boundaries.
+    fn chunk_mappings(mut maps: Vec<ModbusMapping>, max_allowed: u16) -> Vec<Vec<ModbusMapping>> {
+        maps.sort_by_key(|m| (m.address, m.bit_offset));
+        let max = u32::from(max_allowed);
+        let mut chunks: Vec<Vec<ModbusMapping>> = Vec::new();
+        let mut current: Vec<ModbusMapping> = Vec::new();
+        let mut chunk_start = 0u32;
+        let mut chunk_end = 0u32;
+
+        for mapping in maps {
+            let map_start = u32::from(mapping.address);
+            let map_end = map_start + u32::from(mapping.quantity.max(1)) - 1;
+            if current.is_empty() {
+                chunk_start = map_start;
+                chunk_end = map_end;
+                current.push(mapping);
+                continue;
+            }
+            let contiguous = map_start <= chunk_end + 1;
+            let candidate_end = chunk_end.max(map_end);
+            if contiguous && candidate_end - chunk_start + 1 <= max {
+                chunk_end = candidate_end;
+                current.push(mapping);
+            } else {
+                chunks.push(std::mem::take(&mut current));
+                chunk_start = map_start;
+                chunk_end = map_end;
+                current.push(mapping);
+            }
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+        chunks
+    }
+
+    fn chunk_bounds(mappings: &[ModbusMapping]) -> (u16, u16) {
+        let start = mappings.iter().map(|m| m.address).min().unwrap_or_default();
+        let end = mappings
+            .iter()
+            .map(|m| u32::from(m.address) + u32::from(m.quantity.max(1)) - 1)
+            .max()
+            .unwrap_or(u32::from(start));
+        (start, (end - u32::from(start) + 1) as u16)
     }
 
     /// Internal implementation of a single read/write cycle, returning the
@@ -913,38 +972,10 @@ impl ModbusDriver {
 
         // Reuse or establish persistent client context for reads.
         let io_timeout = Duration::from_millis(self.config.io_timeout_ms);
-        {
-            let mut guard = self.client.lock().await;
-            if guard.is_none() {
-                match self.connect_with_backoff().await {
-                    Ok(ctx_new) => {
-                        *guard = Some(ctx_new);
-                    }
-                    Err(e) => {
-                        error!(error = ?e, "Failed to establish persistent Modbus context");
-                        return Err(e);
-                    }
-                }
-            }
-        }
-
-        // Take the persistent context out of the mutex so we do not hold the mutex across awaits.
-        let mut maybe_ctx = {
-            let mut guard = self.client.lock().await;
-            guard.take()
-        };
-        if maybe_ctx.is_none() {
-            match self.connect_with_backoff().await {
-                Ok(ctx_new) => maybe_ctx = Some(ctx_new),
-                Err(e) => {
-                    error!(error = ?e, "Failed to obtain Modbus context");
-                    return Err(e);
-                }
-            }
-        }
-        let ctx_ref = maybe_ctx
-            .as_mut()
-            .ok_or_else(|| DriverError::Other("No Modbus context available".into()))?;
+        let mut ctx = self.acquire_client().await.map_err(|e| {
+            error!(error = ?e, "Failed to establish persistent Modbus context");
+            e
+        })?;
 
         // Group mappings by function and address to minimize round-trips.
         let mut by_func: HashMap<ModbusFunction, Vec<ModbusMapping>> = HashMap::new();
@@ -959,269 +990,65 @@ impl ModbusDriver {
         const MAX_REGISTERS: u16 = 125;
         const MAX_COILS: u16 = 2000;
 
-        for (func, mut maps) in by_func.into_iter() {
-            if maps.is_empty() {
-                continue;
-            }
-            maps.sort_by_key(|m| m.address);
+        for (func, maps) in by_func.into_iter() {
+            let max_allowed: u16 = match func {
+                ModbusFunction::HoldingRegisters | ModbusFunction::InputRegisters => MAX_REGISTERS,
+                ModbusFunction::Coils | ModbusFunction::DiscreteInputs => MAX_COILS,
+            };
 
-            // build contiguous groups
-            let mut groups: Vec<(u16, u16, Vec<ModbusMapping>)> = Vec::new(); // (start_addr, quantity, mappings)
-            for m in maps.into_iter() {
-                if let Some(last) = groups.last_mut() {
-                    let (start, qty, vecm) = last;
-                    let end = start.wrapping_add(*qty).wrapping_sub(1);
-                    if m.address <= end.wrapping_add(1) {
-                        let new_end = std::cmp::max(end, m.address + m.quantity - 1);
-                        *qty = new_end - *start + 1;
-                        vecm.push(m);
-                    } else {
-                        groups.push((m.address, m.quantity, vec![m]));
+            for chunk_members in Self::chunk_mappings(maps, max_allowed) {
+                let (chunk_start, chunk_qty) = Self::chunk_bounds(&chunk_members);
+                if chunk_qty > max_allowed {
+                    warn!(
+                        function = %func,
+                        address = chunk_start,
+                        quantity = chunk_qty,
+                        "Modbus mapping exceeds protocol read limit; marking ConfigError"
+                    );
+                    for mapping in &chunk_members {
+                        let _ = self
+                            .registry
+                            .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::ConfigError);
                     }
-                } else {
-                    groups.push((m.address, m.quantity, vec![m]));
+                    continue;
+                }
+
+                match Self::read_single_raw(&func, &mut ctx, chunk_start, chunk_qty, io_timeout)
+                    .await
+                {
+                    Ok(payload) => {
+                        for mapping in &chunk_members {
+                            self.apply_mapping_payload(mapping, &payload, chunk_start);
+                        }
+                    }
+                    Err(failure) if failure.is_config_exception() => {
+                        for mapping in &chunk_members {
+                            let _ = self
+                                .registry
+                                .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::ConfigError);
+                        }
+                    }
+                    Err(failure) => {
+                        let msg = failure.message();
+                        for mapping in &chunk_members {
+                            let _ = self
+                                .registry
+                                .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
+                        }
+                        let _ = self
+                            .send_health_event("read_error", Some(msg.clone()))
+                            .await;
+                        self.drop_client().await;
+                        return Err(match failure {
+                            ReadFailure::Timeout => DriverError::Timeout,
+                            _ => DriverError::Modbus(msg),
+                        });
+                    }
                 }
             }
-
-            // perform reads per group, splitting into protocol-safe chunks if needed
-            for (start_addr, quantity, group_members) in groups {
-                // determine max_allowed for this function
-                let max_allowed: u16 = match func {
-                    ModbusFunction::HoldingRegisters | ModbusFunction::InputRegisters => {
-                        MAX_REGISTERS
-                    }
-                    ModbusFunction::Coils | ModbusFunction::DiscreteInputs => MAX_COILS,
-                };
-
-                // We'll read in chunks starting at `chunk_start` for `chunk_qty` words/coils
-                let mut chunk_start = start_addr;
-                let mut remaining = quantity as u32; // operate in u32 to avoid overflow in arithmetic
-
-                while remaining > 0 {
-                    let chunk_qty = std::cmp::min(remaining as u16, max_allowed) as u16;
-                    // perform function-specific read using ctx_ref
-                    let read_result = match func {
-                        ModbusFunction::HoldingRegisters => {
-                            match time::timeout(
-                                io_timeout,
-                                ctx_ref.read_holding_registers(chunk_start, chunk_qty),
-                            )
-                            .await
-                            {
-                                Ok(Ok(Ok(regs))) => Ok((
-                                    ModbusDriver::registers_to_bytes(&regs),
-                                    Some(regs.len() as u16),
-                                )),
-                                Ok(Ok(Err(e))) => Err(format!("{:?}", e)),
-                                Ok(Err(transport)) => Err(format!("Transport: {}", transport)),
-                                Err(_) => Err("Timeout".to_string()),
-                            }
-                        }
-                        ModbusFunction::InputRegisters => {
-                            match time::timeout(
-                                io_timeout,
-                                ctx_ref.read_input_registers(chunk_start, chunk_qty),
-                            )
-                            .await
-                            {
-                                Ok(Ok(Ok(regs))) => Ok((
-                                    ModbusDriver::registers_to_bytes(&regs),
-                                    Some(regs.len() as u16),
-                                )),
-                                Ok(Ok(Err(e))) => Err(format!("{:?}", e)),
-                                Ok(Err(transport)) => Err(format!("Transport: {}", transport)),
-                                Err(_) => Err("Timeout".to_string()),
-                            }
-                        }
-                        ModbusFunction::Coils => {
-                            match time::timeout(
-                                io_timeout,
-                                ctx_ref.read_coils(chunk_start, chunk_qty),
-                            )
-                            .await
-                            {
-                                Ok(Ok(Ok(bits))) => {
-                                    // pack bits into words
-                                    let mut regs = Vec::with_capacity(bits.len().div_ceil(16));
-                                    let mut i = 0usize;
-                                    while i < bits.len() {
-                                        let mut w: u16 = 0;
-                                        for bit in 0..16 {
-                                            if i + bit < bits.len() && bits[i + bit] {
-                                                w |= 1 << bit;
-                                            }
-                                        }
-                                        regs.push(w);
-                                        i += 16;
-                                    }
-                                    Ok((
-                                        ModbusDriver::registers_to_bytes(&regs),
-                                        Some(regs.len() as u16),
-                                    ))
-                                }
-                                Ok(Ok(Err(e))) => Err(format!("{:?}", e)),
-                                Ok(Err(transport)) => Err(format!("Transport: {}", transport)),
-                                Err(_) => Err("Timeout".to_string()),
-                            }
-                        }
-                        ModbusFunction::DiscreteInputs => {
-                            match time::timeout(
-                                io_timeout,
-                                ctx_ref.read_discrete_inputs(chunk_start, chunk_qty),
-                            )
-                            .await
-                            {
-                                Ok(Ok(Ok(bits))) => {
-                                    let mut regs = Vec::with_capacity(bits.len().div_ceil(16));
-                                    let mut i = 0usize;
-                                    while i < bits.len() {
-                                        let mut w: u16 = 0;
-                                        for bit in 0..16 {
-                                            if i + bit < bits.len() && bits[i + bit] {
-                                                w |= 1 << bit;
-                                            }
-                                        }
-                                        regs.push(w);
-                                        i += 16;
-                                    }
-                                    Ok((
-                                        ModbusDriver::registers_to_bytes(&regs),
-                                        Some(regs.len() as u16),
-                                    ))
-                                }
-                                Ok(Ok(Err(e))) => Err(format!("{:?}", e)),
-                                Ok(Err(transport)) => Err(format!("Transport: {}", transport)),
-                                Err(_) => Err("Timeout".to_string()),
-                            }
-                        }
-                    };
-
-                    match read_result {
-                        Ok((raw_bytes, _reg_count_opt)) => {
-                            // For each mapping in the group, extract the portion that intersects this chunk and decode it.
-                            let chunk_start_u32 = chunk_start as u32;
-                            let chunk_end_u32 = chunk_start_u32 + (chunk_qty as u32) - 1;
-                            for mapping in &group_members {
-                                let map_start_u32 = mapping.address as u32;
-                                let map_end_u32 = map_start_u32 + (mapping.quantity as u32) - 1;
-                                // Check intersection
-                                if map_end_u32 < chunk_start_u32 || map_start_u32 > chunk_end_u32 {
-                                    // mapping not covered by this chunk
-                                    continue;
-                                }
-                                // overlap range in word addresses
-                                let overlap_start = std::cmp::max(map_start_u32, chunk_start_u32);
-                                let overlap_end = std::cmp::min(map_end_u32, chunk_end_u32);
-                                let offset_words = (overlap_start - chunk_start_u32) as usize;
-                                let len_words = (overlap_end - overlap_start + 1) as usize;
-                                let off_bytes = offset_words * 2;
-                                let len_bytes = len_words * 2;
-                                if off_bytes + len_bytes > raw_bytes.len() {
-                                    warn!(tag = %mapping.tag_id, "Short payload for mapping in chunk; expected {} bytes, have {}", len_bytes, raw_bytes.len() - off_bytes);
-                                    let _ = self.registry.set_tag_quality(
-                                        mapping.tag_id.as_ref(),
-                                        TagQuality::ConfigError,
-                                    );
-                                    continue;
-                                }
-                                let slice = raw_bytes[off_bytes..off_bytes + len_bytes].to_vec();
-                                let ordered =
-                                    driver_common::apply_byte_order(slice, &mapping.byte_order);
-                                if self
-                                    .registry
-                                    .get_definition(mapping.tag_id.as_ref())
-                                    .is_err()
-                                {
-                                    warn!(tag = %mapping.tag_id, "Tag definition not found in registry; skipping decode");
-                                    let _ = self.registry.set_tag_quality(
-                                        mapping.tag_id.as_ref(),
-                                        TagQuality::ConfigError,
-                                    );
-                                    continue;
-                                }
-                                match self.registry.get_tag(mapping.tag_id.as_ref()) {
-                                    Ok(_existing) => {
-                                        match ModbusDriver::decode_bytes_to_tagvalue(
-                                            &mapping.data_type,
-                                            &ordered,
-                                            &mapping.function,
-                                            mapping.bit_offset,
-                                        ) {
-                                            Ok(tv) => {
-                                                let source_ts = OffsetDateTime::now_utc();
-                                                let _ = self.registry.update_tag_value(
-                                                    mapping.tag_id.as_ref(),
-                                                    tv,
-                                                    TagQuality::Good,
-                                                    source_ts,
-                                                );
-                                            }
-                                            Err(e) => {
-                                                warn!(tag = %mapping.tag_id, error = %e, "Failed to decode registers");
-                                                let _ = self.registry.set_tag_quality(
-                                                    mapping.tag_id.as_ref(),
-                                                    TagQuality::ConfigError,
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Err(_) => {
-                                        // Not found in runtime: mark as bad and continue (prevents noisy logs).
-                                        let _ = self.registry.set_tag_quality(
-                                            mapping.tag_id.as_ref(),
-                                            TagQuality::CommLost,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Err(err_str) => {
-                            let is_illegal = err_str.contains("Illegal")
-                                || err_str.contains("Address")
-                                || err_str.contains("IllegalDataAddress");
-                            if is_illegal {
-                                for mapping in &group_members {
-                                    let _ = self.registry.set_tag_quality(
-                                        mapping.tag_id.as_ref(),
-                                        TagQuality::ConfigError,
-                                    );
-                                }
-                                // advance to next chunk
-                            } else {
-                                for mapping in &group_members {
-                                    let _ = self.registry.set_tag_quality(
-                                        mapping.tag_id.as_ref(),
-                                        TagQuality::CommLost,
-                                    );
-                                }
-                                let _ = self
-                                    .send_health_event("read_error", Some(err_str.clone()))
-                                    .await;
-                                let mut guard = self.client.lock().await;
-                                *guard = None;
-                                return Err(DriverError::Modbus(err_str));
-                            }
-                        }
-                    }
-
-                    // advance to next chunk
-                    let advance = chunk_qty as u32;
-                    let next = (chunk_start as u32).wrapping_add(advance);
-                    if next > u16::MAX as u32 {
-                        error!("Modbus chunk_start overflow at address {}", chunk_start);
-                        break;
-                    }
-                    chunk_start = next as u16;
-                    remaining = remaining.saturating_sub(advance);
-                } // end while remaining > 0
-            } // end for groups
-        } // end for by_func
-
-        // Put the persistent context back into the mutex so next cycle can reuse it.
-        {
-            let mut guard = self.client.lock().await;
-            *guard = maybe_ctx;
         }
+
+        self.restore_client(ctx).await;
         Ok(())
     }
 }
@@ -1307,6 +1134,12 @@ impl ProtocolDriver for ModbusDriver {
     fn validate(&self) -> Result<(), DynDriverError> {
         use std::collections::HashMap;
 
+        if self.config.unit_id == 0 {
+            return Err(Box::new(DriverError::mapping(
+                "Modbus unit_id must be in 1..=255".to_string(),
+            )));
+        }
+
         for m in &self.config.mappings {
             if m.quantity == 0 {
                 return Err(Box::new(DriverError::mapping(format!(
@@ -1319,6 +1152,33 @@ impl ProtocolDriver for ModbusDriver {
                     "Mapping '{}' has invalid bit_offset {} (must be 0..15)",
                     m.tag_id, m.bit_offset
                 ))));
+            }
+
+            let end_address = u32::from(m.address) + u32::from(m.quantity) - 1;
+            if end_address > u32::from(u16::MAX) {
+                return Err(Box::new(DriverError::mapping(format!(
+                    "Mapping '{}' range {}..={} exceeds the 16-bit Modbus address space",
+                    m.tag_id, m.address, end_address
+                ))));
+            }
+
+            match m.function {
+                ModbusFunction::HoldingRegisters | ModbusFunction::InputRegisters => {
+                    if m.quantity > 125 {
+                        return Err(Box::new(DriverError::mapping(format!(
+                            "Mapping '{}' requests {} registers, exceeding the Modbus read limit of 125",
+                            m.tag_id, m.quantity
+                        ))));
+                    }
+                }
+                ModbusFunction::Coils | ModbusFunction::DiscreteInputs => {
+                    if m.quantity > 2000 {
+                        return Err(Box::new(DriverError::mapping(format!(
+                            "Mapping '{}' requests {} coils, exceeding the Modbus read limit of 2000",
+                            m.tag_id, m.quantity
+                        ))));
+                    }
+                }
             }
 
             let required_quantity = match m.data_type {
@@ -1336,6 +1196,12 @@ impl ProtocolDriver for ModbusDriver {
                     m.tag_id, m.data_type, required_quantity, m.quantity
                 ))));
             }
+            if m.data_type == TagDataType::Bool && m.byte_order != WordOrder::ABCD {
+                return Err(Box::new(DriverError::mapping(format!(
+                    "Mapping '{}' Bool mapping requires byte_order ABCD, got {:?}",
+                    m.tag_id, m.byte_order
+                ))));
+            }
 
             match m.function {
                 ModbusFunction::InputRegisters | ModbusFunction::DiscreteInputs if m.writable => {
@@ -1345,6 +1211,16 @@ impl ProtocolDriver for ModbusDriver {
                     ))));
                 }
                 _ => {}
+            }
+
+            if m.writable
+                && matches!(m.data_type, TagDataType::String | TagDataType::ByteString)
+                && m.quantity > 123
+            {
+                return Err(Box::new(DriverError::mapping(format!(
+                    "Writable string mapping '{}' spans {} registers, exceeding the Modbus write limit of 123",
+                    m.tag_id, m.quantity
+                ))));
             }
 
             if (m.byte_order == WordOrder::CDAB || m.byte_order == WordOrder::DCBA)
@@ -1362,12 +1238,24 @@ impl ProtocolDriver for ModbusDriver {
             by_func.entry(m.function.clone()).or_default().push(m);
         }
         for (func, mut vecm) in by_func.into_iter() {
-            vecm.sort_by_key(|m| m.address);
+            vecm.sort_by_key(|m| (m.address, m.bit_offset));
             for w in 0..vecm.len().saturating_sub(1) {
                 let cur = vecm[w];
                 let next = vecm[w + 1];
                 let cur_end = cur.address.saturating_add(cur.quantity).saturating_sub(1);
                 if next.address <= cur_end {
+                    let distinct_bits = matches!(
+                        func,
+                        ModbusFunction::HoldingRegisters | ModbusFunction::InputRegisters
+                    ) && cur.data_type == TagDataType::Bool
+                        && next.data_type == TagDataType::Bool
+                        && cur.address == next.address
+                        && cur.quantity == 1
+                        && next.quantity == 1
+                        && cur.bit_offset != next.bit_offset;
+                    if distinct_bits {
+                        continue;
+                    }
                     return Err(Box::new(DriverError::mapping(format!(
                         "Overlapping Modbus ranges for function {:?}: '{}'[{}..{}] overlaps '{}'[{}..{}]",
                         func,
