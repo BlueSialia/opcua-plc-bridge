@@ -27,6 +27,65 @@ use tokio_modbus::slave::Slave;
 
 use driver_common::{DriverFuture, DynDriverError, ProtocolDriver};
 
+/// Outcome of a single Modbus I/O request, preserving the structured exception.
+#[derive(Debug)]
+enum IoOutcome<T> {
+    Ok(T),
+    Exception(tokio_modbus::ExceptionCode),
+    Transport(String),
+    Timeout,
+}
+
+impl<T> IoOutcome<T> {
+    fn into_unit(self) -> IoOutcome<()> {
+        match self {
+            IoOutcome::Ok(_) => IoOutcome::Ok(()),
+            IoOutcome::Exception(e) => IoOutcome::Exception(e),
+            IoOutcome::Transport(s) => IoOutcome::Transport(s),
+            IoOutcome::Timeout => IoOutcome::Timeout,
+        }
+    }
+}
+
+/// Failed Modbus read request, preserving exception classification.
+#[derive(Debug)]
+enum ReadFailure {
+    Exception(tokio_modbus::ExceptionCode),
+    Transport(String),
+    Timeout,
+}
+
+impl ReadFailure {
+    fn is_config_exception(&self) -> bool {
+        matches!(self, ReadFailure::Exception(code) if is_config_exception(*code))
+    }
+
+    fn message(&self) -> String {
+        match self {
+            ReadFailure::Exception(code) => format!("{code:?}"),
+            ReadFailure::Transport(msg) => msg.clone(),
+            ReadFailure::Timeout => "Timeout".to_string(),
+        }
+    }
+}
+
+/// Device exceptions that indicate a configuration/addressing problem rather
+/// than a communication failure.
+fn is_config_exception(code: tokio_modbus::ExceptionCode) -> bool {
+    matches!(
+        code,
+        tokio_modbus::ExceptionCode::IllegalFunction
+            | tokio_modbus::ExceptionCode::IllegalDataAddress
+            | tokio_modbus::ExceptionCode::IllegalDataValue
+    )
+}
+
+/// Payload returned by a Modbus read chunk.
+enum ReadPayload {
+    Registers(Vec<u8>),
+    Coils(Vec<bool>),
+}
+
 /// Modbus driver holding connection state and interacting with the TagRegistry.
 pub struct ModbusDriver {
     config: ModbusConfig,
@@ -141,6 +200,279 @@ impl ModbusDriver {
         ctx.set_slave(Slave(self.config.unit_id));
         debug!(endpoint = %self.config.endpoint, unit = self.config.unit_id, "Connected to Modbus TCP");
         Ok(ctx)
+    }
+
+    async fn acquire_client(&self) -> Result<ClientContext, DriverError> {
+        let existing = { self.client.lock().await.take() };
+        if let Some(ctx) = existing {
+            return Ok(ctx);
+        }
+        self.connect_with_backoff().await
+    }
+
+    async fn restore_client(&self, ctx: ClientContext) {
+        *self.client.lock().await = Some(ctx);
+    }
+
+    async fn drop_client(&self) {
+        *self.client.lock().await = None;
+    }
+
+    fn write_abandoned(req: &WriteRequest) -> bool {
+        req.deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            || req.reply.as_ref().is_some_and(|reply| reply.is_closed())
+    }
+
+    async fn read_holding_word_io(
+        ctx: &mut ClientContext,
+        address: u16,
+        io_timeout: Duration,
+    ) -> IoOutcome<u16> {
+        match time::timeout(io_timeout, ctx.read_holding_registers(address, 1)).await {
+            Ok(Ok(Ok(regs))) if !regs.is_empty() => IoOutcome::Ok(regs[0]),
+            Ok(Ok(Ok(_))) => IoOutcome::Transport("empty register response".into()),
+            Ok(Ok(Err(e))) => IoOutcome::Exception(e),
+            Ok(Err(transport)) => IoOutcome::Transport(format!("Transport: {transport}")),
+            Err(_) => IoOutcome::Timeout,
+        }
+    }
+
+    async fn write_registers_io(
+        ctx: &mut ClientContext,
+        address: u16,
+        words: &[u16],
+        io_timeout: Duration,
+    ) -> IoOutcome<()> {
+        match time::timeout(io_timeout, ctx.write_multiple_registers(address, words)).await {
+            Ok(Ok(Ok(()))) => IoOutcome::Ok(()),
+            Ok(Ok(Err(e))) => IoOutcome::Exception(e),
+            Ok(Err(transport)) => IoOutcome::Transport(format!("Transport: {transport}")),
+            Err(_) => IoOutcome::Timeout,
+        }
+    }
+
+    async fn write_coil_io(
+        ctx: &mut ClientContext,
+        address: u16,
+        value: bool,
+        io_timeout: Duration,
+    ) -> IoOutcome<()> {
+        match time::timeout(io_timeout, ctx.write_single_coil(address, value)).await {
+            Ok(Ok(Ok(()))) => IoOutcome::Ok(()),
+            Ok(Ok(Err(e))) => IoOutcome::Exception(e),
+            Ok(Err(transport)) => IoOutcome::Transport(format!("Transport: {transport}")),
+            Err(_) => IoOutcome::Timeout,
+        }
+    }
+
+    /// Apply write success/error handling and return a cycle-fatal error if the
+    /// connection should be dropped and the poll cycle aborted.
+    async fn finish_write_outcome(
+        &self,
+        mapping: &ModbusMapping,
+        req: &mut WriteRequest,
+        outcome: IoOutcome<()>,
+    ) -> Option<DriverError> {
+        match outcome {
+            IoOutcome::Ok(()) => {
+                let source_ts = OffsetDateTime::now_utc();
+                let _ = self.registry.update_tag_value(
+                    mapping.tag_id.as_ref(),
+                    req.value.clone(),
+                    TagQuality::Good,
+                    source_ts,
+                );
+                if let Some(reply) = req.take_reply() {
+                    let _ = reply.send(Ok(()));
+                }
+                None
+            }
+            IoOutcome::Exception(e) => {
+                let emsg = format!("{e:?}");
+                if is_config_exception(e) {
+                    warn!(tag = %mapping.tag_id, exception = ?e, "Modbus write rejected by device");
+                    let _ = self
+                        .registry
+                        .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::ConfigError);
+                    if let Some(reply) = req.take_reply() {
+                        let _ = reply.send(Err(format!("Modbus exception: {emsg}")));
+                    }
+                    None
+                } else {
+                    error!(tag = %mapping.tag_id, exception = ?e, "Modbus write failed");
+                    let _ = self
+                        .registry
+                        .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
+                    if let Some(reply) = req.take_reply() {
+                        let _ = reply.send(Err(format!("Modbus error: {emsg}")));
+                    }
+                    let _ = self
+                        .send_health_event("write_error", Some(emsg.clone()))
+                        .await;
+                    self.drop_client().await;
+                    Some(DriverError::Modbus(emsg))
+                }
+            }
+            IoOutcome::Transport(msg) => {
+                error!(tag = %mapping.tag_id, error = %msg, "Modbus transport error on write");
+                let _ = self
+                    .registry
+                    .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
+                if let Some(reply) = req.take_reply() {
+                    let _ = reply.send(Err(msg.clone()));
+                }
+                self.drop_client().await;
+                Some(DriverError::Modbus(msg))
+            }
+            IoOutcome::Timeout => {
+                warn!(tag = %mapping.tag_id, "Modbus write timed out");
+                let _ = self
+                    .registry
+                    .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
+                if let Some(reply) = req.take_reply() {
+                    let _ = reply.send(Err("Timeout".to_string()));
+                }
+                self.drop_client().await;
+                Some(DriverError::Timeout)
+            }
+        }
+    }
+
+    async fn read_single_raw(
+        func: &ModbusFunction,
+        ctx: &mut ClientContext,
+        address: u16,
+        quantity: u16,
+        io_timeout: Duration,
+    ) -> Result<ReadPayload, ReadFailure> {
+        match func {
+            ModbusFunction::HoldingRegisters => {
+                match time::timeout(io_timeout, ctx.read_holding_registers(address, quantity)).await
+                {
+                    Ok(Ok(Ok(regs))) => Ok(ReadPayload::Registers(Self::registers_to_bytes(&regs))),
+                    Ok(Ok(Err(e))) => Err(ReadFailure::Exception(e)),
+                    Ok(Err(transport)) => {
+                        Err(ReadFailure::Transport(format!("Transport: {transport}")))
+                    }
+                    Err(_) => Err(ReadFailure::Timeout),
+                }
+            }
+            ModbusFunction::InputRegisters => {
+                match time::timeout(io_timeout, ctx.read_input_registers(address, quantity)).await {
+                    Ok(Ok(Ok(regs))) => Ok(ReadPayload::Registers(Self::registers_to_bytes(&regs))),
+                    Ok(Ok(Err(e))) => Err(ReadFailure::Exception(e)),
+                    Ok(Err(transport)) => {
+                        Err(ReadFailure::Transport(format!("Transport: {transport}")))
+                    }
+                    Err(_) => Err(ReadFailure::Timeout),
+                }
+            }
+            ModbusFunction::Coils => {
+                match time::timeout(io_timeout, ctx.read_coils(address, quantity)).await {
+                    Ok(Ok(Ok(bits))) => Ok(ReadPayload::Coils(bits)),
+                    Ok(Ok(Err(e))) => Err(ReadFailure::Exception(e)),
+                    Ok(Err(transport)) => {
+                        Err(ReadFailure::Transport(format!("Transport: {transport}")))
+                    }
+                    Err(_) => Err(ReadFailure::Timeout),
+                }
+            }
+            ModbusFunction::DiscreteInputs => {
+                match time::timeout(io_timeout, ctx.read_discrete_inputs(address, quantity)).await {
+                    Ok(Ok(Ok(bits))) => Ok(ReadPayload::Coils(bits)),
+                    Ok(Ok(Err(e))) => Err(ReadFailure::Exception(e)),
+                    Ok(Err(transport)) => {
+                        Err(ReadFailure::Transport(format!("Transport: {transport}")))
+                    }
+                    Err(_) => Err(ReadFailure::Timeout),
+                }
+            }
+        }
+    }
+
+    fn apply_mapping_payload(
+        &self,
+        mapping: &ModbusMapping,
+        payload: &ReadPayload,
+        base_start: u16,
+    ) {
+        match payload {
+            ReadPayload::Coils(bits) => {
+                let bit_index = (mapping.address as u32 - base_start as u32) as usize;
+                let Some(&bit) = bits.get(bit_index) else {
+                    warn!(tag = %mapping.tag_id, "Short coil payload for mapping");
+                    let _ = self
+                        .registry
+                        .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::ConfigError);
+                    return;
+                };
+                if self
+                    .registry
+                    .get_definition(mapping.tag_id.as_ref())
+                    .is_err()
+                {
+                    warn!(tag = %mapping.tag_id, "Tag definition not found in registry; skipping decode");
+                    return;
+                }
+                let source_ts = OffsetDateTime::now_utc();
+                let _ = self.registry.update_tag_value(
+                    mapping.tag_id.as_ref(),
+                    TagValue::Bool(bit),
+                    TagQuality::Good,
+                    source_ts,
+                );
+            }
+            ReadPayload::Registers(raw_bytes) => {
+                let offset_words = (mapping.address as u32 - base_start as u32) as usize;
+                let off_bytes = offset_words * 2;
+                let len_bytes = mapping.quantity as usize * 2;
+                if off_bytes + len_bytes > raw_bytes.len() {
+                    warn!(
+                        tag = %mapping.tag_id,
+                        "Short payload for mapping in chunk; expected {} bytes, have {}",
+                        len_bytes,
+                        raw_bytes.len().saturating_sub(off_bytes)
+                    );
+                    let _ = self
+                        .registry
+                        .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::ConfigError);
+                    return;
+                }
+                let slice = raw_bytes[off_bytes..off_bytes + len_bytes].to_vec();
+                let ordered = driver_common::apply_byte_order(slice, &mapping.byte_order);
+                if self
+                    .registry
+                    .get_definition(mapping.tag_id.as_ref())
+                    .is_err()
+                {
+                    warn!(tag = %mapping.tag_id, "Tag definition not found in registry; skipping decode");
+                    return;
+                }
+                match ModbusDriver::decode_bytes_to_tagvalue(
+                    &mapping.data_type,
+                    &ordered,
+                    &mapping.function,
+                    mapping.bit_offset,
+                ) {
+                    Ok(tv) => {
+                        let source_ts = OffsetDateTime::now_utc();
+                        let _ = self.registry.update_tag_value(
+                            mapping.tag_id.as_ref(),
+                            tv,
+                            TagQuality::Good,
+                            source_ts,
+                        );
+                    }
+                    Err(e) => {
+                        warn!(tag = %mapping.tag_id, error = %e, "Failed to decode registers");
+                        let _ = self
+                            .registry
+                            .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::ConfigError);
+                    }
+                }
+            }
+        }
     }
 
     /// Decode registers (Vec<u16>) into raw bytes (big-endian per Modbus spec).

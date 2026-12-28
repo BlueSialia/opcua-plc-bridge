@@ -725,3 +725,34 @@ fn validate_rejects_zero_quantity() {
     let driver = ModbusDriver::new(config, registry);
     assert!(driver.validate().is_err());
 }
+
+/// #feature DRV-MODBUS, UA-QUALITY
+#[tokio::test]
+async fn illegal_address_exception_is_classified_as_config_error() {
+    let server = TestModbusServer::new();
+    let (addr, _jh) = spawn_test_server(&server).await;
+    server
+        .fail_reads_with(tokio_modbus::ExceptionCode::IllegalDataAddress)
+        .await;
+    let mapping = ModbusMapping::new(
+        "bad",
+        0,
+        1,
+        ModbusFunction::HoldingRegisters,
+        TagDataType::UInt16,
+        0,
+        false,
+        WordOrder::ABCD,
+    );
+    let registry = make_registry(&[("bad", TagDataType::UInt16)]);
+    let driver = make_driver(addr, 1, vec![mapping], registry.clone());
+
+    driver
+        .run_read_cycle_impl()
+        .await
+        .expect("device config exception is non-fatal");
+    assert_eq!(
+        registry.get_tag("bad").unwrap().quality,
+        TagQuality::ConfigError
+    );
+}
