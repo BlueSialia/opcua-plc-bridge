@@ -577,6 +577,56 @@ async fn malformed_write_response_drops_cached_connection() {
     assert_eq!(*tag.value, TagValue::UInt16(0x002A));
 }
 
+/// #feature DRV-FINS, UA-READ
+#[tokio::test]
+async fn distinct_bool_bits_in_same_word_are_decoded_in_one_read() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        perform_node_handshake(&mut socket, CLIENT_NODE, SERVER_NODE).await;
+        expect_read_and_respond(&mut socket, &[0x00, 0x0A]).await;
+    });
+
+    let mappings = vec![
+        TagMapping::new(
+            "bit1",
+            0x82,
+            100,
+            1,
+            1,
+            false,
+            WordOrder::ABCD,
+            TagDataType::Bool,
+        ),
+        TagMapping::new(
+            "bit3",
+            0x82,
+            100,
+            3,
+            1,
+            false,
+            WordOrder::ABCD,
+            TagDataType::Bool,
+        ),
+    ];
+    let (driver, registry) = make_driver(addr, mappings);
+    driver
+        .validate()
+        .expect("distinct Bool bits share a FINS word");
+
+    driver.read_cycle().await.expect("single read cycle");
+    server.await.expect("server task");
+
+    let bit1 = registry.get_tag("bit1").expect("bit1");
+    let bit3 = registry.get_tag("bit3").expect("bit3");
+    assert_eq!(bit1.quality, TagQuality::Good);
+    assert_eq!(*bit1.value, TagValue::Bool(true));
+    assert_eq!(bit3.quality, TagQuality::Good);
+    assert_eq!(*bit3.value, TagValue::Bool(true));
+}
+
 /// #feature DRV-FINS, UA-QUALITY
 #[tokio::test]
 async fn stalled_handshake_returns_bounded_timeout_and_marks_tags_non_good() {

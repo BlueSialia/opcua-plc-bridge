@@ -51,6 +51,8 @@ write_mode = "ConfirmedAck"
 #   byte_order   - byte ordering for multi-register values:
 #                  ABCD, BADC, CDAB, DCBA (default ABCD)
 #   word_count   - number of 16-bit words for this value (default 1)
+#   bit_offset   - (Bool tags) bit index 0-15 inside the addressed word/register;
+#                  for Modbus, setting it selects holding registers instead of coils
 #   area         - (FINS only) explicit memory area code, e.g. 0x82 for D-area;
 #                  if omitted, inferred from address string convention
 #
@@ -85,6 +87,7 @@ id = "ns=1;s=OmronPLC.StatusFlag"
 name = "StatusFlag"
 address = "D101"
 data_type = "Bool"
+bit_offset = 3
 writable = false
 
 # 32-bit float spanning two words (D102-D103), with CDAB byte order

@@ -50,6 +50,19 @@ fn parse_data_type(s: &str) -> Result<TagDataType> {
     }
 }
 
+/// Resolve and validate the configured bit offset for a tag (0..=15).
+fn resolve_bit_offset(t: &TagConfig) -> Result<u8> {
+    match t.bit_offset {
+        Some(bit) if bit >= 16 => Err(anyhow!(
+            "Invalid bit_offset {} for tag '{}' (must be 0..15)",
+            bit,
+            t.id
+        )),
+        Some(bit) => Ok(bit),
+        None => Ok(0),
+    }
+}
+
 fn validate_fixed_word_count(data_type: &TagDataType, word_count: u16) -> Result<()> {
     let required = match data_type {
         TagDataType::Bool | TagDataType::Int16 | TagDataType::UInt16 => 1,
@@ -144,12 +157,20 @@ pub fn tagconfig_to_fins_mapping(t: &TagConfig) -> Result<driver_fins::TagMappin
     validate_fixed_word_count(&dt, word_count)?;
 
     let byte_order = parse_byte_order(t.byte_order.as_deref(), "FINS mapping")?;
+    if dt == TagDataType::Bool && byte_order != WordOrder::ABCD {
+        return Err(anyhow!(
+            "FINS Bool mapping '{}' requires byte_order ABCD, got {:?}",
+            t.id,
+            byte_order
+        ));
+    }
+    let bit_offset = resolve_bit_offset(t)?;
 
     Ok(driver_fins::TagMapping {
         tag_id: Arc::from(t.id.clone()),
         area,
         address,
-        bit_offset: 0,
+        bit_offset,
         word_count,
         writable: t.writable,
         byte_order,
@@ -185,15 +206,17 @@ pub fn tagconfig_to_modbus_mapping(t: &TagConfig) -> Result<driver_modbus::Modbu
     // Resolve the TagDataType from textual config so drivers decode based on the mapping type
     let data_type = parse_data_type(&t.data_type)?;
 
-    // Choose default Modbus function based on the declared data type (bool -> coils)
+    // Choose default Modbus function based on the declared data type (bool -> coils),
+    // unless an explicit bit_offset selects a bit inside a holding register.
     let function = match data_type {
-        TagDataType::Bool => driver_modbus::ModbusFunction::Coils,
+        TagDataType::Bool if t.bit_offset.is_none() => driver_modbus::ModbusFunction::Coils,
         _ => driver_modbus::ModbusFunction::HoldingRegisters,
     };
 
     validate_fixed_word_count(&data_type, quantity)?;
 
     let byte_order = parse_byte_order(t.byte_order.as_deref(), "Modbus mapping")?;
+    let bit_offset = resolve_bit_offset(t)?;
 
     Ok(driver_modbus::ModbusMapping {
         tag_id: Arc::from(t.id.clone()),
@@ -203,7 +226,7 @@ pub fn tagconfig_to_modbus_mapping(t: &TagConfig) -> Result<driver_modbus::Modbu
         function,
         writable: t.writable,
         byte_order,
-        bit_offset: 0,
+        bit_offset,
     })
 }
 
@@ -224,6 +247,7 @@ mod tests {
             byte_order: None,
             word_count: None,
             area: None,
+            bit_offset: None,
         };
         let def = tagconfig_to_definition(&t, "PLC1").expect("convert");
         assert_eq!(def.id.as_ref(), "T");
@@ -243,6 +267,7 @@ mod tests {
             byte_order: Some("CDAB".into()),
             word_count: Some(1),
             area: None,
+            bit_offset: None,
         };
         let m = tagconfig_to_fins_mapping(&t).expect("fins mapping");
         assert_eq!(m.tag_id.as_ref(), "t1");
@@ -263,6 +288,7 @@ mod tests {
             byte_order: None,
             word_count: Some(1),
             area: Some(0x83), // CIO area
+            bit_offset: None,
         };
         let m = tagconfig_to_fins_mapping(&t).expect("fins mapping with explicit area");
         assert_eq!(m.area, 0x83);
@@ -281,6 +307,7 @@ mod tests {
             byte_order: Some("BADC".into()),
             word_count: Some(2),
             area: None,
+            bit_offset: None,
         };
         let m = tagconfig_to_modbus_mapping(&t).expect("modbus mapping");
         assert_eq!(m.tag_id.as_ref(), "m1");
@@ -302,6 +329,7 @@ mod tests {
             byte_order: None,
             word_count: None,
             area: None,
+            bit_offset: None,
         };
         assert!(tagconfig_to_modbus_mapping(&tag).is_err());
         assert!(tagconfig_to_fins_mapping(&tag).is_err());
@@ -313,5 +341,46 @@ mod tests {
         tag.word_count = Some(4);
         assert_eq!(tagconfig_to_modbus_mapping(&tag).unwrap().quantity, 4);
         assert_eq!(tagconfig_to_fins_mapping(&tag).unwrap().word_count, 4);
+    }
+
+    /// #feature DRV-MODBUS, DRV-FINS
+    #[test]
+    fn bit_offsets_map_to_driver_mappings() {
+        let base = |data_type: &str, address: &str, bit_offset: Option<u8>| TagConfig {
+            id: "bit".into(),
+            name: "bit".into(),
+            address: address.into(),
+            data_type: data_type.into(),
+            writable: true,
+            byte_order: None,
+            word_count: Some(1),
+            area: None,
+            bit_offset,
+        };
+
+        let coil = tagconfig_to_modbus_mapping(&base("Bool", "0", None)).expect("coil mapping");
+        assert_eq!(coil.function, driver_modbus::ModbusFunction::Coils);
+        assert_eq!(coil.bit_offset, 0);
+
+        let holding =
+            tagconfig_to_modbus_mapping(&base("Bool", "0", Some(3))).expect("holding bit mapping");
+        assert_eq!(
+            holding.function,
+            driver_modbus::ModbusFunction::HoldingRegisters
+        );
+        assert_eq!(holding.bit_offset, 3);
+
+        let mut fins_tag = base("Bool", "D100", Some(5));
+        let fins = tagconfig_to_fins_mapping(&fins_tag).expect("fins bit mapping");
+        assert_eq!(fins.bit_offset, 5);
+
+        assert!(tagconfig_to_modbus_mapping(&base("Bool", "0", Some(16))).is_err());
+        assert!(tagconfig_to_fins_mapping(&base("Bool", "D100", Some(16))).is_err());
+
+        fins_tag.byte_order = Some("BADC".into());
+        assert!(
+            tagconfig_to_fins_mapping(&fins_tag).is_err(),
+            "FINS Bool mappings require ABCD byte order"
+        );
     }
 }

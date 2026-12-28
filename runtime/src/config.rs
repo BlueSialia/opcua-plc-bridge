@@ -144,6 +144,11 @@ pub struct TagConfig {
     /// If absent, the area is inferred from the address string convention.
     #[serde(default)]
     pub area: Option<u8>,
+
+    /// Optional bit offset (0-15) inside the addressed word/register for Bool tags.
+    /// For Modbus, setting this selects holding registers instead of coils.
+    #[serde(default)]
+    pub bit_offset: Option<u8>,
 }
 
 /// Validation error returned when config values are semantically invalid.

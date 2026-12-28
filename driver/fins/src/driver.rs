@@ -146,6 +146,12 @@ impl FinsDriver {
                     m.tag_id, m.byte_order
                 )));
             }
+            if m.data_type == TagDataType::Bool && m.byte_order != WordOrder::ABCD {
+                return Err(DriverError::mapping(format!(
+                    "Mapping '{}' Bool mapping requires byte_order ABCD, got {:?}",
+                    m.tag_id, m.byte_order
+                )));
+            }
         }
 
         let mut by_area: std::collections::HashMap<u8, Vec<&crate::mapping::TagMapping>> =
@@ -154,12 +160,21 @@ impl FinsDriver {
             by_area.entry(m.area).or_default().push(m);
         }
         for (area, mut vecm) in by_area.into_iter() {
-            vecm.sort_by_key(|m| m.address);
+            vecm.sort_by_key(|m| (m.address, m.bit_offset));
             for w in 0..vecm.len().saturating_sub(1) {
                 let cur = vecm[w];
                 let next = vecm[w + 1];
                 let cur_end = cur.address + (cur.word_count as u32) - 1;
                 if next.address <= cur_end {
+                    let distinct_bits = cur.data_type == TagDataType::Bool
+                        && next.data_type == TagDataType::Bool
+                        && cur.address == next.address
+                        && cur.word_count == 1
+                        && next.word_count == 1
+                        && cur.bit_offset != next.bit_offset;
+                    if distinct_bits {
+                        continue;
+                    }
                     let next_end = next.address + (next.word_count as u32) - 1;
                     return Err(DriverError::mapping(format!(
                         "Overlapping FINS ranges for area 0x{:02X}: '{}'[{}..{}] overlaps '{}'[{}..{}]",
