@@ -185,21 +185,22 @@ pub fn tagconfig_to_fins_mapping(t: &TagConfig) -> Result<driver_fins::TagMappin
 pub fn tagconfig_to_modbus_mapping(t: &TagConfig) -> Result<driver_modbus::ModbusMapping> {
     let addr = t.address.trim();
 
-    // Accept either register-offset notation (e.g. "0") or human Modbus notation
-    // (e.g. "40001" for holding register 0). Parse as u32 first to avoid overflow
-    // and then normalize human notation (>=40001 -> subtract 40001).
+    // Accept raw zero-based offsets 0..=40000 or human holding-register
+    // notation 40001..=49999 (e.g. "40001" for register offset 0). Values above
+    // 49999 are ambiguous and rejected instead of silently wrapping.
     let raw = addr
         .parse::<u32>()
         .with_context(|| format!("Invalid Modbus address '{}'", addr))?;
-    let normalized = if raw >= 40001 { raw - 40001 } else { raw };
-    if normalized > (u16::MAX as u32) {
-        return Err(anyhow!(
-            "Modbus address '{}' normalized to {} exceeds u16 range",
-            addr,
-            normalized
-        ));
-    }
-    let address = normalized as u16;
+    let address = match raw {
+        0..=40000 => raw as u16,
+        40001..=49999 => (raw - 40001) as u16,
+        _ => {
+            return Err(anyhow!(
+                "Modbus address '{}' is out of range; use a raw offset 0..=40000 or human notation 40001..=49999",
+                addr
+            ));
+        }
+    };
 
     let quantity = t.word_count.unwrap_or(1);
 
@@ -341,6 +342,37 @@ mod tests {
         tag.word_count = Some(4);
         assert_eq!(tagconfig_to_modbus_mapping(&tag).unwrap().quantity, 4);
         assert_eq!(tagconfig_to_fins_mapping(&tag).unwrap().word_count, 4);
+    }
+
+    /// #feature DRV-MODBUS
+    #[test]
+    fn modbus_address_ranges_are_unambiguous() {
+        let tag = |address: &str| TagConfig {
+            id: "m".into(),
+            name: "m".into(),
+            address: address.into(),
+            data_type: "UInt16".into(),
+            writable: false,
+            byte_order: None,
+            word_count: Some(1),
+            area: None,
+            bit_offset: None,
+        };
+        assert_eq!(tagconfig_to_modbus_mapping(&tag("0")).unwrap().address, 0);
+        assert_eq!(
+            tagconfig_to_modbus_mapping(&tag("40000")).unwrap().address,
+            40000
+        );
+        assert_eq!(
+            tagconfig_to_modbus_mapping(&tag("40001")).unwrap().address,
+            0
+        );
+        assert_eq!(
+            tagconfig_to_modbus_mapping(&tag("49999")).unwrap().address,
+            9998
+        );
+        assert!(tagconfig_to_modbus_mapping(&tag("50000")).is_err());
+        assert!(tagconfig_to_modbus_mapping(&tag("65535")).is_err());
     }
 
     /// #feature DRV-MODBUS, DRV-FINS

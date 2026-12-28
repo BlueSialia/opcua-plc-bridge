@@ -62,9 +62,11 @@ write_mode = "ConfirmedAck"
 #   - When `area` is set, address is a raw numeric offset within that area
 #
 # Modbus address strings:
-#   - "0"      → holding register 0
-#   - "40001"  → holding register 0 (human notation, auto-subtracts 40001)
-#   - Booleans default to coils, other types default to holding registers
+#   - "0".."40000"   → raw zero-based register offset
+#   - "40001".."49999" → human holding-register notation (subtracts 40001)
+#   - Values above 49999 are rejected as ambiguous
+#   - Booleans default to coils; setting bit_offset selects holding registers
+#   - Other types default to holding registers
 
 # ── FINS example ─────────────────────────────────────────────────────────────
 [[plcs]]
