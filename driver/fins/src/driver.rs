@@ -560,7 +560,7 @@ impl FinsDriver {
                 mapping.data_type
             )));
         }
-        let words = Self::tagvalue_to_words_standard(value)?;
+        let mut words = Self::tagvalue_to_words_standard(value)?;
         let required_words: Option<usize> = match mapping.data_type {
             TagDataType::Bool | TagDataType::UInt16 | TagDataType::Int16 => Some(1),
             TagDataType::UInt32 | TagDataType::Int32 | TagDataType::Float => Some(2),
@@ -582,20 +582,23 @@ impl FinsDriver {
                 )));
             }
         } else {
-            if words.is_empty() {
+            let width = mapping.word_count as usize;
+            if words.len() > width {
                 return Err(DriverError::mapping(format!(
-                    "Write for tag '{}' produced zero words",
-                    mapping.tag_id
-                )));
-            }
-            let limit = (mapping.word_count as usize).min(max_words_per_request as usize);
-            if words.len() > limit {
-                return Err(DriverError::mapping(format!(
-                    "Write for tag '{}' produced {} words, exceeding limit {} (mapping word_count {}, max_words_per_request {})",
+                    "Write for tag '{}' produced {} words, exceeding mapping word_count {}",
                     mapping.tag_id,
                     words.len(),
-                    limit,
-                    mapping.word_count,
+                    mapping.word_count
+                )));
+            }
+            if words.len() < width {
+                words.resize(width, 0);
+            }
+            if words.len() > max_words_per_request as usize {
+                return Err(DriverError::mapping(format!(
+                    "Write for tag '{}' requires {} words, exceeding max_words_per_request {}",
+                    mapping.tag_id,
+                    words.len(),
                     max_words_per_request
                 )));
             }
@@ -1890,9 +1893,10 @@ mod tests {
             WordOrder::ABCD,
             TagDataType::String,
         );
-        assert!(
+        assert_eq!(
             FinsDriver::prepare_write_words(&string_mapping, &TagValue::String(String::new()), 999)
-                .is_err()
+                .unwrap(),
+            vec![0, 0, 0, 0]
         );
         assert!(
             FinsDriver::prepare_write_words(
@@ -1901,6 +1905,31 @@ mod tests {
                 999
             )
             .is_err()
+        );
+        let bytes_mapping = TagMapping::new(
+            "tag",
+            0x82,
+            100,
+            0,
+            2,
+            true,
+            WordOrder::ABCD,
+            TagDataType::ByteString,
+        );
+        assert_eq!(
+            FinsDriver::prepare_write_words(&bytes_mapping, &TagValue::ByteString(Vec::new()), 999)
+                .unwrap(),
+            vec![0, 0]
+        );
+        assert_eq!(
+            FinsDriver::prepare_write_words(&bytes_mapping, &TagValue::ByteString(vec![0xAB]), 999)
+                .unwrap(),
+            vec![0xAB00, 0]
+        );
+        assert_eq!(
+            FinsDriver::prepare_write_words(&string_mapping, &TagValue::String("a".into()), 999)
+                .unwrap(),
+            vec![0x6100, 0, 0, 0]
         );
         assert!(
             FinsDriver::prepare_write_words(
@@ -1912,7 +1941,13 @@ mod tests {
         );
         assert!(
             FinsDriver::prepare_write_words(&string_mapping, &TagValue::String("abcd".into()), 2)
-                .is_ok()
+                .is_err(),
+            "padded full-width write must respect max_words_per_request"
+        );
+        assert_eq!(
+            FinsDriver::prepare_write_words(&string_mapping, &TagValue::String("abcd".into()), 999)
+                .unwrap(),
+            vec![0x6162, 0x6364, 0, 0]
         );
 
         let u32_mapping = TagMapping::new(

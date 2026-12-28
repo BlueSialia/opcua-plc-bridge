@@ -902,7 +902,9 @@ impl ModbusDriver {
                             }
                             ModbusFunction::HoldingRegisters => {
                                 // Convert TagValue to registers (u16 words) using standard ordering
-                                let words = match crate::driver::tagvalue_to_registers(&req.value) {
+                                let mut words = match crate::driver::tagvalue_to_registers(
+                                    &req.value,
+                                ) {
                                     Ok(w) => w,
                                     Err(e) => {
                                         warn!(error = %e, "Failed to convert TagValue to registers for write");
@@ -917,6 +919,15 @@ impl ModbusDriver {
                                         continue;
                                     }
                                 };
+                                if matches!(
+                                    mapping.data_type,
+                                    TagDataType::String | TagDataType::ByteString
+                                ) {
+                                    let width = usize::from(mapping.quantity);
+                                    if words.len() < width {
+                                        words.resize(width, 0);
+                                    }
+                                }
                                 // Prepare bytes from standard words, apply byte-ordering per mapping, then re-split to words
                                 let mut tx_bytes = Vec::with_capacity(words.len() * 2);
                                 for w in &words {

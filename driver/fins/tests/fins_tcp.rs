@@ -420,3 +420,67 @@ async fn oversized_variable_write_emits_no_fins_write_command() {
     let tag = registry.get_tag("tag").expect("tag exists");
     assert_eq!(tag.quality, TagQuality::Good);
 }
+
+/// #feature DRV-FINS, UA-WRITE
+#[tokio::test]
+async fn under_width_string_write_pads_to_mapping_width() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        perform_node_handshake(&mut socket, CLIENT_NODE, SERVER_NODE).await;
+        let expected_writes: [[u8; 6]; 2] = [
+            [0x41, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ];
+        for expected in expected_writes {
+            let (_length, frame) = read_request_frame(&mut socket).await;
+            assert_eq!(frame[10..12], [0x01, 0x02], "expected FINS memory write");
+            assert_eq!(frame[12..18], [0x82, 0x00, 0x64, 0x00, 0x00, 0x03]);
+            assert_eq!(&frame[18..], &expected, "write must be padded to 3 words");
+            let sid = frame[9];
+            let response =
+                fins_response_frame(0xC0, CLIENT_NODE, SERVER_NODE, sid, [0x01, 0x02], 0, &[]);
+            socket
+                .write_all(&tcp_response(&response))
+                .await
+                .expect("write response");
+        }
+        expect_read_and_respond(&mut socket, b"AB\0\0\0\0").await;
+    });
+
+    let mapping = TagMapping::new(
+        "tag",
+        0x82,
+        100,
+        0,
+        3,
+        true,
+        WordOrder::ABCD,
+        TagDataType::String,
+    );
+    let (driver, registry) = make_driver(addr, vec![mapping]);
+
+    let (tx1, rx1) = oneshot::channel();
+    driver
+        .write_sender()
+        .send(WriteRequest::new("tag", TagValue::String("A".into())).with_reply(tx1))
+        .await
+        .expect("enqueue short write");
+    let (tx2, rx2) = oneshot::channel();
+    driver
+        .write_sender()
+        .send(WriteRequest::new("tag", TagValue::String(String::new())).with_reply(tx2))
+        .await
+        .expect("enqueue empty write");
+
+    driver.read_cycle().await.expect("read cycle");
+    server.await.expect("server task");
+    rx1.await.expect("reply 1").expect("short write ok");
+    rx2.await.expect("reply 2").expect("empty write ok");
+    assert_eq!(
+        registry.get_tag("tag").expect("tag").quality,
+        TagQuality::Good
+    );
+}

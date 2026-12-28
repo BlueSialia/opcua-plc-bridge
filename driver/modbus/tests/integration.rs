@@ -1237,3 +1237,61 @@ async fn bool_bits_in_same_holding_register_read_and_write_preserve_other_bits()
     read_res.expect("read cycle after clear");
     assert_eq!(server.holding.read().await.get(&10), Some(&0x000C));
 }
+
+/// #feature DRV-MODBUS, UA-WRITE
+#[tokio::test]
+async fn under_width_string_write_pads_to_mapping_width() {
+    let server = TestModbusServer::new();
+    for addr in 100..104 {
+        server.set_holding(addr, 0xFFFF).await;
+    }
+    server.set_holding(104, 0xBEEF).await;
+    let (addr, _jh) = spawn_test_server(&server).await;
+    let mapping = ModbusMapping::new(
+        "text",
+        100,
+        4,
+        ModbusFunction::HoldingRegisters,
+        TagDataType::String,
+        0,
+        true,
+        WordOrder::ABCD,
+    );
+    let registry = make_registry(&[("text", TagDataType::String)]);
+    let driver = make_driver(addr, 1, vec![mapping], registry.clone());
+
+    let (write_res, read_res) = tokio::join!(
+        driver.submit_write("text", TagValue::String("A".into())),
+        driver.run_read_cycle_impl(),
+    );
+    write_res.expect("short string write ok");
+    read_res.expect("read cycle");
+    {
+        let holding = server.holding.read().await;
+        assert_eq!(holding.get(&100), Some(&0x4100));
+        for addr in 101..104 {
+            assert_eq!(
+                holding.get(&addr),
+                Some(&0),
+                "word {addr} must be zero-padded"
+            );
+        }
+        assert_eq!(holding.get(&104), Some(&0xBEEF));
+    }
+
+    for addr in 100..104 {
+        server.set_holding(addr, 0xFFFF).await;
+    }
+    let (write_res, read_res) = tokio::join!(
+        driver.submit_write("text", TagValue::String(String::new())),
+        driver.run_read_cycle_impl(),
+    );
+    write_res.expect("empty string write ok");
+    read_res.expect("read cycle after empty write");
+    {
+        let holding = server.holding.read().await;
+        for addr in 100..104 {
+            assert_eq!(holding.get(&addr), Some(&0), "word {addr} must be zeroed");
+        }
+    }
+}
