@@ -81,9 +81,6 @@ async fn setup_fins_driver(
     let fins_cfg = FinsConfigInternal {
         name: plc.name.clone(),
         endpoint,
-        cycle_ms: plc.cycle_ms,
-        keepalive_secs: plc.keepalive_secs.unwrap_or(30),
-        max_backoff_secs: plc.max_backoff_secs.unwrap_or(30),
         io_timeout_ms: plc.io_timeout_ms.unwrap_or(2000),
         mappings,
         max_words_per_request: plc.max_words_per_request.unwrap_or(960),
@@ -136,10 +133,7 @@ async fn setup_modbus_driver(
         name: plc.name.clone(),
         endpoint,
         unit_id: plc.unit_id.unwrap_or(1),
-        cycle_ms: plc.cycle_ms,
         mappings,
-        keepalive_secs: plc.keepalive_secs.unwrap_or(30),
-        max_backoff_secs: plc.max_backoff_secs.unwrap_or(30),
         io_timeout_ms: plc.io_timeout_ms.unwrap_or(2000),
     };
     let modbus_drv = Arc::new(ModbusDriver::new(modbus_cfg, registry.clone()));

@@ -109,10 +109,6 @@ pub struct PlcConfig {
     #[serde(default)]
     pub max_words_per_request: Option<u32>,
 
-    /// TCP keepalive in seconds (default 30, driver-level).
-    #[serde(default)]
-    pub keepalive_secs: Option<u64>,
-
     /// Maximum reconnect backoff in seconds (default 30).
     #[serde(default)]
     pub max_backoff_secs: Option<u64>,

@@ -37,7 +37,6 @@ write_mode = "ConfirmedAck"
 #   endpoint              - TCP socket address (host:port)
 #   cycle_ms              - poll interval in milliseconds (min 10)
 #   unit_id               - Modbus slave/unit id (1-255); Ignored for FINS.
-#   keepalive_secs        - TCP keepalive interval in seconds (default 30)
 #   max_backoff_secs      - max reconnect backoff in seconds (default 30)
 #   io_timeout_ms         - IO timeout for Modbus and FINS/TCP operations (default 2000)
 #   max_words_per_request - (FINS only) max words per read/write command (default 960)

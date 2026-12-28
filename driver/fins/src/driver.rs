@@ -1686,7 +1686,6 @@ mod tests {
         let cfg = FinsConfig::new(
             "plc",
             SocketAddr::from(([127, 0, 0, 1], 9600)),
-            100,
             vec![mapping],
         );
         FinsDriver::new(cfg, registry)
@@ -1719,7 +1718,6 @@ mod tests {
         let mut cfg = FinsConfig::new(
             "plc",
             SocketAddr::from(([127, 0, 0, 1], 9600)),
-            100,
             vec![mapping],
         );
         cfg.io_timeout_ms = 0;
@@ -1822,9 +1820,6 @@ mod tests {
         let base_cfg = |max_words| FinsConfig {
             name: "t".into(),
             endpoint: SocketAddr::from(([127, 0, 0, 1], 9600)),
-            cycle_ms: 100,
-            keepalive_secs: 30,
-            max_backoff_secs: 30,
             io_timeout_ms: 2000,
             mappings: vec![],
             max_words_per_request: max_words,
@@ -1848,12 +1843,7 @@ mod tests {
             WordOrder::ABCD,
             TagDataType::UInt32,
         );
-        let cfg = FinsConfig::new(
-            "t",
-            SocketAddr::from(([127, 0, 0, 1], 9600)),
-            100,
-            vec![mapping],
-        );
+        let cfg = FinsConfig::new("t", SocketAddr::from(([127, 0, 0, 1], 9600)), vec![mapping]);
         assert!(FinsDriver::validate_config(&cfg).is_err());
     }
 
@@ -1879,12 +1869,7 @@ mod tests {
         );
         let registry =
             Arc::new(core_model::TagRegistry::from_definitions(&[def]).expect("registry"));
-        let mut cfg = FinsConfig::new(
-            "t",
-            SocketAddr::from(([127, 0, 0, 1], 9600)),
-            100,
-            vec![mapping],
-        );
+        let mut cfg = FinsConfig::new("t", SocketAddr::from(([127, 0, 0, 1], 9600)), vec![mapping]);
         cfg.max_words_per_request = 0;
         let drv = FinsDriver::new(cfg, registry);
         assert!(drv.read_groups.is_empty());
@@ -1967,9 +1952,6 @@ mod tests {
         let cfg = FinsConfig {
             name: "t".into(),
             endpoint: SocketAddr::from(([127, 0, 0, 1], 9600)),
-            cycle_ms: 100,
-            keepalive_secs: 30,
-            max_backoff_secs: 30,
             io_timeout_ms: 2000,
             mappings: vec![],
             max_words_per_request: 960,
@@ -1991,9 +1973,6 @@ mod tests {
         let cfg = FinsConfig {
             name: "t2".into(),
             endpoint: SocketAddr::from(([127, 0, 0, 1], 9600)),
-            cycle_ms: 100,
-            keepalive_secs: 30,
-            max_backoff_secs: 30,
             io_timeout_ms: 2000,
             mappings: vec![TagMapping::new(
                 Arc::from("t1"),

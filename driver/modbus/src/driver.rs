@@ -1136,7 +1136,6 @@ mod tests {
             name: "test-modbus".into(),
             endpoint: SocketAddr::from_str("127.0.0.1:502").unwrap(),
             unit_id: 1,
-            cycle_ms: 1000,
             mappings: vec![ModbusMapping::new(
                 "tag1",
                 0,
@@ -1147,8 +1146,6 @@ mod tests {
                 true,
                 WordOrder::ABCD,
             )],
-            keepalive_secs: 0,
-            max_backoff_secs: 1,
             io_timeout_ms: 2000,
         };
         let drv = ModbusDriver::new(cfg, registry.clone());

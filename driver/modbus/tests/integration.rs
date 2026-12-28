@@ -190,7 +190,7 @@ fn make_driver(
     mappings: Vec<ModbusMapping>,
     registry: Arc<TagRegistry>,
 ) -> ModbusDriver {
-    let config = ModbusConfig::new("test-plc", addr, unit_id, 100, mappings);
+    let config = ModbusConfig::new("test-plc", addr, unit_id, mappings);
     ModbusDriver::new(config, registry)
 }
 
@@ -520,7 +520,7 @@ async fn driver_reconnects_after_server_restart() {
         WordOrder::ABCD,
     );
     let registry = make_registry(&[("rtag", TagDataType::UInt16)]);
-    let config = ModbusConfig::new("test-plc", addr, 1, 100, vec![mapping]);
+    let config = ModbusConfig::new("test-plc", addr, 1, vec![mapping]);
     let driver = ModbusDriver::new(config, registry.clone());
 
     // The driver makes one bounded attempt; reconnect backoff belongs to the runtime.
@@ -701,7 +701,7 @@ fn validate_rejects_overlapping_ranges() {
         ),
     ];
     let registry = make_registry(&[("x", TagDataType::UInt16), ("y", TagDataType::UInt16)]);
-    let config = ModbusConfig::new("test", "127.0.0.1:502".parse().unwrap(), 1, 100, mappings);
+    let config = ModbusConfig::new("test", "127.0.0.1:502".parse().unwrap(), 1, mappings);
     let driver = ModbusDriver::new(config, registry);
     let result = driver.validate();
     assert!(result.is_err(), "overlapping ranges must fail validation");
@@ -721,7 +721,7 @@ fn validate_rejects_zero_quantity() {
         WordOrder::ABCD,
     )];
     let registry = make_registry(&[("z", TagDataType::UInt16)]);
-    let config = ModbusConfig::new("test", "127.0.0.1:502".parse().unwrap(), 1, 100, mappings);
+    let config = ModbusConfig::new("test", "127.0.0.1:502".parse().unwrap(), 1, mappings);
     let driver = ModbusDriver::new(config, registry);
     assert!(driver.validate().is_err());
 }

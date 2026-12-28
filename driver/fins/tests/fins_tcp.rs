@@ -113,7 +113,7 @@ fn make_driver_with_timeout(
         })
         .collect();
     let registry = Arc::new(TagRegistry::from_definitions(&defs).expect("registry"));
-    let mut config = FinsConfig::new("plc", addr, 100, mappings);
+    let mut config = FinsConfig::new("plc", addr, mappings);
     config.io_timeout_ms = io_timeout_ms;
     (FinsDriver::new(config, registry.clone()), registry)
 }
