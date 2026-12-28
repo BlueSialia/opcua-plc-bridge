@@ -696,6 +696,14 @@ impl ModbusDriver {
         (start, (end - u32::from(start) + 1) as u16)
     }
 
+    fn mark_mappings_quality(&self, mappings: &[ModbusMapping], quality: &TagQuality) {
+        for mapping in mappings {
+            let _ = self
+                .registry
+                .set_tag_quality(mapping.tag_id.as_ref(), quality.clone());
+        }
+    }
+
     /// Internal implementation of a single read/write cycle, returning the
     /// driver-specific `DriverError`. The runtime-facing `ProtocolDriver` adapter
     /// calls this and converts errors into the boxed `DynDriverError`.
@@ -990,59 +998,78 @@ impl ModbusDriver {
         const MAX_REGISTERS: u16 = 125;
         const MAX_COILS: u16 = 2000;
 
+        const SPLIT_BUDGET: usize = 32;
+        let mut split_budget = SPLIT_BUDGET;
+
         for (func, maps) in by_func.into_iter() {
             let max_allowed: u16 = match func {
                 ModbusFunction::HoldingRegisters | ModbusFunction::InputRegisters => MAX_REGISTERS,
                 ModbusFunction::Coils | ModbusFunction::DiscreteInputs => MAX_COILS,
             };
 
-            for chunk_members in Self::chunk_mappings(maps, max_allowed) {
-                let (chunk_start, chunk_qty) = Self::chunk_bounds(&chunk_members);
-                if chunk_qty > max_allowed {
-                    warn!(
-                        function = %func,
-                        address = chunk_start,
-                        quantity = chunk_qty,
-                        "Modbus mapping exceeds protocol read limit; marking ConfigError"
-                    );
-                    for mapping in &chunk_members {
-                        let _ = self
-                            .registry
-                            .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::ConfigError);
+            for chunk in Self::chunk_mappings(maps, max_allowed) {
+                let mut pending: Vec<(Vec<ModbusMapping>, bool)> = vec![(chunk, false)];
+                while let Some((chunk_members, from_split)) = pending.pop() {
+                    if from_split {
+                        if split_budget == 0 {
+                            self.mark_mappings_quality(&chunk_members, &TagQuality::ConfigError);
+                            continue;
+                        }
+                        split_budget -= 1;
                     }
-                    continue;
-                }
 
-                match Self::read_single_raw(&func, &mut ctx, chunk_start, chunk_qty, io_timeout)
-                    .await
-                {
-                    Ok(payload) => {
-                        for mapping in &chunk_members {
-                            self.apply_mapping_payload(mapping, &payload, chunk_start);
-                        }
+                    let (chunk_start, chunk_qty) = Self::chunk_bounds(&chunk_members);
+                    if chunk_qty > max_allowed {
+                        warn!(
+                            function = %func,
+                            address = chunk_start,
+                            quantity = chunk_qty,
+                            "Modbus mapping exceeds protocol read limit; marking ConfigError"
+                        );
+                        self.mark_mappings_quality(&chunk_members, &TagQuality::ConfigError);
+                        continue;
                     }
-                    Err(failure) if failure.is_config_exception() => {
-                        for mapping in &chunk_members {
-                            let _ = self
-                                .registry
-                                .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::ConfigError);
+
+                    match Self::read_single_raw(&func, &mut ctx, chunk_start, chunk_qty, io_timeout)
+                        .await
+                    {
+                        Ok(payload) => {
+                            for mapping in &chunk_members {
+                                self.apply_mapping_payload(mapping, &payload, chunk_start);
+                            }
                         }
-                    }
-                    Err(failure) => {
-                        let msg = failure.message();
-                        for mapping in &chunk_members {
-                            let _ = self
-                                .registry
-                                .set_tag_quality(mapping.tag_id.as_ref(), TagQuality::CommLost);
+                        Err(failure) if failure.is_config_exception() => {
+                            let unsplittable = matches!(
+                                failure,
+                                ReadFailure::Exception(
+                                    tokio_modbus::ExceptionCode::IllegalFunction
+                                )
+                            );
+                            if chunk_members.len() > 1 && !unsplittable && split_budget > 0 {
+                                let mid = chunk_members.len() / 2;
+                                let right = chunk_members[mid..].to_vec();
+                                let left = chunk_members[..mid].to_vec();
+                                pending.push((right, true));
+                                pending.push((left, true));
+                            } else {
+                                self.mark_mappings_quality(
+                                    &chunk_members,
+                                    &TagQuality::ConfigError,
+                                );
+                            }
                         }
-                        let _ = self
-                            .send_health_event("read_error", Some(msg.clone()))
-                            .await;
-                        self.drop_client().await;
-                        return Err(match failure {
-                            ReadFailure::Timeout => DriverError::Timeout,
-                            _ => DriverError::Modbus(msg),
-                        });
+                        Err(failure) => {
+                            let msg = failure.message();
+                            self.mark_mappings_quality(&chunk_members, &TagQuality::CommLost);
+                            let _ = self
+                                .send_health_event("read_error", Some(msg.clone()))
+                                .await;
+                            self.drop_client().await;
+                            return Err(match failure {
+                                ReadFailure::Timeout => DriverError::Timeout,
+                                _ => DriverError::Modbus(msg),
+                            });
+                        }
                     }
                 }
             }

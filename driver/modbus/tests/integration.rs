@@ -27,6 +27,8 @@ struct TestModbusServer {
     input: Arc<RwLock<HashMap<u16, u16>>>,
     coils: Arc<RwLock<HashMap<u16, bool>>>,
     read_exception: Arc<RwLock<Option<tokio_modbus::ExceptionCode>>>,
+    fail_holding_address: Arc<RwLock<Option<u16>>>,
+    holding_reads: Arc<RwLock<Vec<(u16, u16)>>>,
 }
 
 impl TestModbusServer {
@@ -36,11 +38,21 @@ impl TestModbusServer {
             input: Arc::new(RwLock::new(HashMap::new())),
             coils: Arc::new(RwLock::new(HashMap::new())),
             read_exception: Arc::new(RwLock::new(None)),
+            fail_holding_address: Arc::new(RwLock::new(None)),
+            holding_reads: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
     async fn fail_reads_with(&self, exception: tokio_modbus::ExceptionCode) {
         *self.read_exception.write().await = Some(exception);
+    }
+
+    async fn fail_holding_address(&self, address: u16) {
+        *self.fail_holding_address.write().await = Some(address);
+    }
+
+    async fn holding_reads(&self) -> Vec<(u16, u16)> {
+        self.holding_reads.read().await.clone()
     }
 
     async fn set_holding(&self, addr: u16, value: u16) {
@@ -71,12 +83,21 @@ impl tokio_modbus::server::Service for TestModbusServer {
         let input = self.input.clone();
         let coils = self.coils.clone();
         let read_exception = self.read_exception.clone();
+        let fail_holding_address = self.fail_holding_address.clone();
+        let holding_reads = self.holding_reads.clone();
 
         Box::pin(async move {
             match req {
                 Request::ReadHoldingRegisters(addr, qty) => {
+                    holding_reads.write().await.push((addr, qty));
                     if let Some(exception) = *read_exception.read().await {
                         return Err(exception);
+                    }
+                    if let Some(bad) = *fail_holding_address.read().await
+                        && addr <= bad
+                        && bad < addr.saturating_add(qty)
+                    {
+                        return Err(tokio_modbus::ExceptionCode::IllegalDataAddress);
                     }
                     let regs = holding.read().await;
                     let values: Vec<u16> = (0..qty)
@@ -168,6 +189,8 @@ impl TestModbusServer {
             input: self.input.clone(),
             coils: self.coils.clone(),
             read_exception: self.read_exception.clone(),
+            fail_holding_address: self.fail_holding_address.clone(),
+            holding_reads: self.holding_reads.clone(),
         }
     }
 }
@@ -935,4 +958,161 @@ fn validate_rejects_out_of_range_and_excessive_mappings() {
         WordOrder::ABCD,
     );
     assert!(check(1, bool_with_two_registers).is_err());
+}
+
+/// #feature DRV-MODBUS, UA-QUALITY
+#[tokio::test]
+async fn config_exception_isolates_only_the_failing_mapping() {
+    let server = TestModbusServer::new();
+    server.set_holding(0, 0x1111).await;
+    server.set_holding(1, 0x2222).await;
+    server.set_holding(2, 0x3333).await;
+    server.fail_holding_address(1).await;
+    let (addr, _jh) = spawn_test_server(&server).await;
+
+    let mappings = vec![
+        ModbusMapping::new(
+            "a",
+            0,
+            1,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::UInt16,
+            0,
+            false,
+            WordOrder::ABCD,
+        ),
+        ModbusMapping::new(
+            "bad",
+            1,
+            1,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::UInt16,
+            0,
+            false,
+            WordOrder::ABCD,
+        ),
+        ModbusMapping::new(
+            "c",
+            2,
+            1,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::UInt16,
+            0,
+            false,
+            WordOrder::ABCD,
+        ),
+    ];
+    let registry = make_registry(&[
+        ("a", TagDataType::UInt16),
+        ("bad", TagDataType::UInt16),
+        ("c", TagDataType::UInt16),
+    ]);
+    let driver = make_driver(addr, 1, mappings, registry.clone());
+
+    driver.run_read_cycle_impl().await.expect("read cycle");
+
+    assert_eq!(
+        *registry.get_tag("a").unwrap().value,
+        TagValue::UInt16(0x1111)
+    );
+    assert_eq!(registry.get_tag("a").unwrap().quality, TagQuality::Good);
+    assert_eq!(
+        registry.get_tag("bad").unwrap().quality,
+        TagQuality::ConfigError
+    );
+    assert_eq!(
+        *registry.get_tag("c").unwrap().value,
+        TagValue::UInt16(0x3333)
+    );
+    assert_eq!(registry.get_tag("c").unwrap().quality, TagQuality::Good);
+}
+
+/// #feature DRV-MODBUS, UA-QUALITY
+#[tokio::test]
+async fn illegal_function_and_global_address_failures_have_bounded_requests() {
+    let illegal_function_server = TestModbusServer::new();
+    illegal_function_server
+        .fail_reads_with(tokio_modbus::ExceptionCode::IllegalFunction)
+        .await;
+    let (addr, _jh) = spawn_test_server(&illegal_function_server).await;
+    let mappings = vec![
+        ModbusMapping::new(
+            "a",
+            0,
+            1,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::UInt16,
+            0,
+            false,
+            WordOrder::ABCD,
+        ),
+        ModbusMapping::new(
+            "b",
+            1,
+            1,
+            ModbusFunction::HoldingRegisters,
+            TagDataType::UInt16,
+            0,
+            false,
+            WordOrder::ABCD,
+        ),
+    ];
+    let registry = make_registry(&[("a", TagDataType::UInt16), ("b", TagDataType::UInt16)]);
+    let driver = make_driver(addr, 1, mappings, registry.clone());
+
+    driver.run_read_cycle_impl().await.expect("read cycle");
+    assert_eq!(
+        illegal_function_server.holding_reads().await.len(),
+        1,
+        "IllegalFunction must not trigger splitting"
+    );
+    for id in ["a", "b"] {
+        assert_eq!(
+            registry.get_tag(id).unwrap().quality,
+            TagQuality::ConfigError
+        );
+    }
+
+    let global_bad_server = TestModbusServer::new();
+    global_bad_server
+        .fail_reads_with(tokio_modbus::ExceptionCode::IllegalDataAddress)
+        .await;
+    let (bad_addr, _jh2) = spawn_test_server(&global_bad_server).await;
+    let ids: Vec<String> = (0..64).map(|i| format!("tag{i}")).collect();
+    let defs: Vec<(&str, TagDataType)> = ids
+        .iter()
+        .map(|id| (id.as_str(), TagDataType::UInt16))
+        .collect();
+    let mappings: Vec<ModbusMapping> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            ModbusMapping::new(
+                id.clone(),
+                i as u16,
+                1,
+                ModbusFunction::HoldingRegisters,
+                TagDataType::UInt16,
+                0,
+                false,
+                WordOrder::ABCD,
+            )
+        })
+        .collect();
+    let registry = make_registry(&defs);
+    let driver = make_driver(bad_addr, 1, mappings, registry.clone());
+
+    driver.run_read_cycle_impl().await.expect("read cycle");
+    let reads = global_bad_server.holding_reads().await;
+    assert!(
+        reads.len() <= 33,
+        "split retries must be bounded by the 32-request budget, got {}",
+        reads.len()
+    );
+    for id in &ids {
+        assert_eq!(
+            registry.get_tag(id).unwrap().quality,
+            TagQuality::ConfigError
+        );
+    }
 }
