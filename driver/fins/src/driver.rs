@@ -641,6 +641,29 @@ impl FinsDriver {
         }
     }
 
+    fn split_read_group(group: &ReadGroup) -> (ReadGroup, ReadGroup) {
+        let mid = group.mappings.len() / 2;
+        let make = |mappings: &[TagMapping]| {
+            let start = mappings
+                .iter()
+                .map(|m| m.address)
+                .min()
+                .unwrap_or(group.start_address);
+            let end = mappings
+                .iter()
+                .map(|m| m.address + u32::from(m.word_count.max(1)) - 1)
+                .max()
+                .unwrap_or(start);
+            ReadGroup {
+                area: group.area,
+                start_address: start,
+                word_count: (end - start + 1) as u16,
+                mappings: mappings.to_vec(),
+            }
+        };
+        (make(&group.mappings[..mid]), make(&group.mappings[mid..]))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn decode_fixed<T>(
         &self,
@@ -1271,6 +1294,8 @@ impl FinsDriver {
         }
 
         let mut first_error: Option<DriverError> = None;
+        const SPLIT_BUDGET: usize = 32;
+        let mut split_budget = SPLIT_BUDGET;
         for (group_idx, group) in self.read_groups.iter().enumerate() {
             let mut maybe_conn = {
                 let mut guard = self.conn.lock().await;
@@ -1292,60 +1317,95 @@ impl FinsDriver {
                 }
             }
             let mut conn = maybe_conn.unwrap();
-            match self
-                .read_range_raw(
-                    &mut conn,
-                    group.area,
-                    group.start_address,
-                    group.word_count,
-                    io_timeout,
-                )
-                .await
-            {
-                Ok((end_code, payload)) => {
-                    {
-                        let mut guard = self.conn.lock().await;
-                        *guard = Some(conn);
+            let mut pending: Vec<(ReadGroup, bool)> = vec![(group.clone(), false)];
+            let mut transport_error: Option<DriverError> = None;
+            while let Some((range, from_split)) = pending.pop() {
+                if from_split {
+                    if split_budget == 0 {
+                        warn!(
+                            area = range.area,
+                            address = range.start_address,
+                            "FINS end-code split budget exhausted; marking remaining tags Error"
+                        );
+                        self.mark_group_quality(
+                            &range,
+                            &TagQuality::Error("FINS end code: split budget exhausted".into()),
+                        );
+                        continue;
                     }
-                    if end_code != 0 {
+                    split_budget -= 1;
+                }
+                match self
+                    .read_range_raw(
+                        &mut conn,
+                        range.area,
+                        range.start_address,
+                        range.word_count,
+                        io_timeout,
+                    )
+                    .await
+                {
+                    Ok((end_code, payload)) => {
+                        if end_code == 0 {
+                            for mapping in &range.mappings {
+                                if let Err(e) = self
+                                    .decode_mapping_from_payload(
+                                        mapping,
+                                        range.start_address,
+                                        &payload,
+                                    )
+                                    .await
+                                {
+                                    warn!(error = %e, tag = %mapping.tag_id, "Failed to decode or update tag; marking Error");
+                                    let _ = self.registry.set_tag_quality(
+                                        mapping.tag_id.as_ref(),
+                                        TagQuality::Error(format!("decode_failed: {e}")),
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        if range.mappings.len() > 1 && split_budget > 0 {
+                            let (left, right) = Self::split_read_group(&range);
+                            pending.push((right, true));
+                            pending.push((left, true));
+                            continue;
+                        }
                         warn!(
                             end_code = end_code,
-                            area = group.area,
-                            address = group.start_address,
-                            "FINS read returned non-zero end code; marking group tags Error"
+                            area = range.area,
+                            address = range.start_address,
+                            "FINS read returned non-zero end code; marking tags Error"
                         );
                         let quality =
                             TagQuality::Error(format!("FINS end code: 0x{:04X}", end_code));
-                        self.mark_group_quality(group, &quality);
-                        continue;
+                        self.mark_group_quality(&range, &quality);
                     }
-                    for mapping in &group.mappings {
-                        if let Err(e) = self
-                            .decode_mapping_from_payload(mapping, group.start_address, &payload)
-                            .await
-                        {
-                            warn!(error = %e, tag = %mapping.tag_id, "Failed to decode or update tag; marking Error");
-                            let _ = self.registry.set_tag_quality(
-                                mapping.tag_id.as_ref(),
-                                TagQuality::Error(format!("decode_failed: {e}")),
-                            );
+                    Err(e) => {
+                        error!(error = ?e, "FINS read range failed");
+                        self.mark_group_quality(&range, &TagQuality::CommLost);
+                        for (remaining, _) in pending.drain(..) {
+                            self.mark_group_quality(&remaining, &TagQuality::CommLost);
                         }
+                        self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
+                        let _ = self
+                            .send_health_event("read_error", Some(format!("{e}")))
+                            .await;
+                        transport_error = Some(e);
+                        break;
                     }
                 }
-                Err(e) => {
-                    error!(error = ?e, "FINS read range failed");
-                    {
-                        let mut guard = self.conn.lock().await;
-                        *guard = None;
-                    }
-                    self.mark_group_quality(group, &TagQuality::CommLost);
-                    self.mark_unvisited_groups_non_good(group_idx + 1, TagQuality::CommLost);
-                    let _ = self
-                        .send_health_event("read_error", Some(format!("{e}")))
-                        .await;
-                    first_error = Some(e);
-                    break;
-                }
+            }
+            if transport_error.is_some() {
+                let mut guard = self.conn.lock().await;
+                *guard = None;
+            } else {
+                let mut guard = self.conn.lock().await;
+                *guard = Some(conn);
+            }
+            if let Some(e) = transport_error {
+                first_error = Some(e);
+                break;
             }
         }
 

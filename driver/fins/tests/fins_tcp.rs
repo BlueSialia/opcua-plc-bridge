@@ -339,6 +339,185 @@ async fn per_tag_decode_failure_does_not_fail_cycle() {
 
 /// #feature DRV-FINS, UA-QUALITY
 #[tokio::test]
+async fn end_code_on_coalesced_group_isolates_failing_mapping() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        perform_node_handshake(&mut socket, CLIENT_NODE, SERVER_NODE).await;
+        for _ in 0..5 {
+            let (_length, frame) = read_request_frame(&mut socket).await;
+            assert_eq!(frame[10..12], [0x01, 0x01]);
+            let sid = frame[9];
+            let start = u16::from_be_bytes([frame[13], frame[14]]) as u32;
+            let qty = u16::from_be_bytes([frame[16], frame[17]]) as u32;
+            let end = start + qty - 1;
+            if (start..=end).contains(&101) {
+                let response = fins_response_frame(
+                    0xC0,
+                    CLIENT_NODE,
+                    SERVER_NODE,
+                    sid,
+                    [0x01, 0x01],
+                    0x1102,
+                    &[],
+                );
+                socket
+                    .write_all(&tcp_response(&response))
+                    .await
+                    .expect("error response");
+            } else {
+                let mut data = Vec::new();
+                for word in start..=end {
+                    let value: u16 = match word {
+                        100 => 0x000A,
+                        102 => 0x000C,
+                        _ => 0,
+                    };
+                    data.extend_from_slice(&value.to_be_bytes());
+                }
+                let response = fins_response_frame(
+                    0xC0,
+                    CLIENT_NODE,
+                    SERVER_NODE,
+                    sid,
+                    [0x01, 0x01],
+                    0,
+                    &data,
+                );
+                socket
+                    .write_all(&tcp_response(&response))
+                    .await
+                    .expect("read response");
+            }
+        }
+    });
+
+    let mappings = vec![
+        TagMapping::new(
+            "a",
+            0x82,
+            100,
+            0,
+            1,
+            false,
+            WordOrder::ABCD,
+            TagDataType::UInt16,
+        ),
+        TagMapping::new(
+            "bad",
+            0x82,
+            101,
+            0,
+            1,
+            false,
+            WordOrder::ABCD,
+            TagDataType::UInt16,
+        ),
+        TagMapping::new(
+            "c",
+            0x82,
+            102,
+            0,
+            1,
+            false,
+            WordOrder::ABCD,
+            TagDataType::UInt16,
+        ),
+    ];
+    let (driver, registry) = make_driver(addr, mappings);
+
+    driver.read_cycle().await.expect("isolated read cycle");
+    server.await.expect("server task");
+
+    assert_eq!(registry.get_tag("a").unwrap().quality, TagQuality::Good);
+    assert_eq!(
+        *registry.get_tag("a").unwrap().value,
+        TagValue::UInt16(0x000A)
+    );
+    assert_eq!(
+        registry.get_tag("bad").unwrap().quality,
+        TagQuality::Error("FINS end code: 0x1102".into())
+    );
+    assert_eq!(registry.get_tag("c").unwrap().quality, TagQuality::Good);
+    assert_eq!(
+        *registry.get_tag("c").unwrap().value,
+        TagValue::UInt16(0x000C)
+    );
+}
+
+/// #feature DRV-FINS, UA-QUALITY
+#[tokio::test]
+async fn global_end_code_split_requests_are_bounded() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        perform_node_handshake(&mut socket, CLIENT_NODE, SERVER_NODE).await;
+        let mut requests = 0usize;
+        loop {
+            let Ok((_length, frame)) =
+                tokio::time::timeout(Duration::from_millis(250), read_request_frame(&mut socket))
+                    .await
+            else {
+                break;
+            };
+            requests += 1;
+            let sid = frame[9];
+            let response = fins_response_frame(
+                0xC0,
+                CLIENT_NODE,
+                SERVER_NODE,
+                sid,
+                [0x01, 0x01],
+                0x1101,
+                &[],
+            );
+            socket
+                .write_all(&tcp_response(&response))
+                .await
+                .expect("error response");
+        }
+        requests
+    });
+
+    let ids: Vec<String> = (0..64).map(|i| format!("tag{i}")).collect();
+    let mappings: Vec<TagMapping> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            TagMapping::new(
+                id.clone(),
+                0x82,
+                i as u32,
+                0,
+                1,
+                false,
+                WordOrder::ABCD,
+                TagDataType::UInt16,
+            )
+        })
+        .collect();
+    let (driver, registry) = make_driver(addr, mappings);
+
+    driver.read_cycle().await.expect("bounded read cycle");
+    let requests = server.await.expect("server task");
+    assert!(
+        requests <= 33,
+        "split retries must be bounded by the 32-request budget, got {requests}"
+    );
+    for id in &ids {
+        assert!(
+            matches!(registry.get_tag(id).unwrap().quality, TagQuality::Error(_)),
+            "tag {id} should be marked Error"
+        );
+    }
+}
+
+/// #feature DRV-FINS, UA-QUALITY
+#[tokio::test]
 async fn stalled_handshake_returns_bounded_timeout_and_marks_tags_non_good() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
