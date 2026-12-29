@@ -40,17 +40,26 @@ impl ServerHandle {
 
     /// Wait for the server task to finish. Returns any backend error if present.
     ///
+    /// Requests shutdown and drops the sender before awaiting the server task so
+    /// `wait()` always stops the server, even when `shutdown()` was never called.
     /// Awaits the server task, then joins the cancelled write bridge on a blocking
     /// worker so a misbehaving executor thread is never blocked by `join()`.
     pub async fn wait(self) -> Result<(), ServerError> {
-        let result = match self.join_handle.await {
+        let ServerHandle {
+            shutdown_tx,
+            join_handle,
+            write_bridge_thread,
+        } = self;
+        let _ = shutdown_tx.send(true);
+        drop(shutdown_tx);
+        let result = match join_handle.await {
             Ok(res) => res,
             Err(join_err) => Err(ServerError::Other(format!(
                 "Server task panicked or was cancelled: {}",
                 join_err
             ))),
         };
-        if let Some(h) = self.write_bridge_thread {
+        if let Some(h) = write_bridge_thread {
             tokio::task::spawn_blocking(move || h.join())
                 .await
                 .map_err(|e| ServerError::Other(format!("Write bridge join task failed: {e}")))?

@@ -332,6 +332,35 @@ async fn login_callback_honors_anonymous_enabled_flag() {
     .await;
 }
 
+/// Dropping/waiting on the handle must stop the server without an explicit shutdown call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_stops_server_without_explicit_shutdown() {
+    let cfg = base_config();
+    let port = cfg.port;
+    let endpoint = cfg.endpoint_url();
+    let server = Server::new(
+        Arc::new(cfg),
+        make_registry("ns=2;s=wait.stop", false),
+        ok_write_handler(),
+    );
+    let handle = server.start().expect("start server");
+    let ready_ep = endpoint.clone();
+    tokio::task::spawn_blocking(move || wait_tcp_ready(&ready_ep))
+        .await
+        .expect("readiness task");
+
+    tokio::time::timeout(Duration::from_secs(10), handle.wait())
+        .await
+        .expect("wait must stop the server without explicit shutdown")
+        .expect("server exited cleanly");
+
+    let target = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    assert!(
+        std::net::TcpStream::connect_timeout(&target, Duration::from_millis(200)).is_err(),
+        "listener must be closed after wait() returns"
+    );
+}
+
 /// Tags whose ids derive the same OPC UA string NodeId must fail startup.
 #[tokio::test]
 async fn duplicate_opcua_node_ids_are_rejected() {

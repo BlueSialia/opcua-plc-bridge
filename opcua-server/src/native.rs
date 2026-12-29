@@ -606,14 +606,24 @@ pub fn start_native_server(
 
     let join_handle = tokio::spawn(async move {
         loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
+            match shutdown_rx.changed().await {
+                Ok(()) => {
                     if *shutdown_rx.borrow() {
-                        info!("Shutdown requested for native OPC UA server; signalling runner and write bridge");
+                        info!(
+                            "Shutdown requested for native OPC UA server; signalling runner and write bridge"
+                        );
                         write_bridge_shutdown.store(true, Ordering::Release);
                         shutdown_flag.store(true, Ordering::Relaxed);
                         break;
                     }
+                }
+                Err(_) => {
+                    info!(
+                        "Shutdown channel closed for native OPC UA server; signalling runner and write bridge"
+                    );
+                    write_bridge_shutdown.store(true, Ordering::Release);
+                    shutdown_flag.store(true, Ordering::Relaxed);
+                    break;
                 }
             }
         }
