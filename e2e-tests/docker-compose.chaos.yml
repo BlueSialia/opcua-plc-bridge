@@ -57,10 +57,16 @@ services:
   bridge:
     build:
       context: ..
-      dockerfile: e2e-tests/bridge/Dockerfile
+      dockerfile: Dockerfile
+      target: e2e
     depends_on:
       - chaos
       - modbus-stdlib
+    environment:
+      RUST_LOG: info
+    command: ["--config", "/etc/opcua/config.toml"]
+    volumes:
+      - ./bridge/config.chaos.toml:/etc/opcua/config.toml:ro
     ports:
       - "4840:4840"
     healthcheck:
