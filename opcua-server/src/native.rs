@@ -551,27 +551,37 @@ pub fn start_native_server(
     }
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel::<bool>(false);
-    let cfg_clone = cfg.clone();
 
     // Use AtomicBool for cross-thread shutdown signalling with ServerRunner.
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let shutdown_flag_for_runner = shutdown_flag.clone();
 
+    info!(
+        "Starting native open62541 OPC UA server on {}:{}",
+        cfg.bind_addr, cfg.port
+    );
+    let runner_handle = tokio::task::spawn_blocking(move || {
+        info!("Running open62541 server runner (blocking thread)");
+        if let Err(e) =
+            runner.run_until_cancelled(|| shutdown_flag_for_runner.load(Ordering::Relaxed))
+        {
+            error!("open62541 runner returned error: {:?}", e);
+        }
+    });
+
+    // discovery_urls() blocks until startup finishes and returns None if the
+    // listener could not be bound, letting callers observe bind failures.
+    if server.discovery_urls().is_none() {
+        shutdown_flag.store(true, Ordering::Relaxed);
+        write_bridge_shutdown.store(true, Ordering::Release);
+        drop(bridge_tx);
+        return Err(ServerError::Io(format!(
+            "Failed to bind OPC UA server listener on {}:{}",
+            cfg.bind_addr, cfg.port
+        )));
+    }
+
     let join_handle = tokio::spawn(async move {
-        info!(
-            "Starting native open62541 OPC UA server on {}:{}",
-            cfg_clone.bind_addr, cfg_clone.port
-        );
-
-        let runner_handle = tokio::task::spawn_blocking(move || {
-            info!("Running open62541 server runner (blocking thread)");
-            if let Err(e) =
-                runner.run_until_cancelled(|| shutdown_flag_for_runner.load(Ordering::Relaxed))
-            {
-                error!("open62541 runner returned error: {:?}", e);
-            }
-        });
-
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {

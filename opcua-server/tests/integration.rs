@@ -332,6 +332,30 @@ async fn login_callback_honors_anonymous_enabled_flag() {
     .await;
 }
 
+/// Startup must fail synchronously when the configured listener cannot bind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bind_failure_is_reported_by_start() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("hold port");
+    let port = listener.local_addr().expect("local addr").port();
+    let mut cfg = base_config();
+    cfg.port = port;
+
+    let server = Server::new(
+        Arc::new(cfg),
+        make_registry("ns=2;s=bind.fail", false),
+        ok_write_handler(),
+    );
+    let err = server
+        .start()
+        .err()
+        .expect("starting on an occupied port must fail");
+    assert!(
+        matches!(&err, ServerError::Io(msg) if msg.contains("Failed to bind")),
+        "unexpected start error: {err}"
+    );
+    drop(listener);
+}
+
 /// Unsupported trust-store / key-length settings, contradictory mode/policy
 /// combinations, and missing login callbacks must fail startup explicitly.
 #[test]
