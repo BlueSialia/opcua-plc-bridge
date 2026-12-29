@@ -332,6 +332,25 @@ async fn login_callback_honors_anonymous_enabled_flag() {
     .await;
 }
 
+/// Tags whose ids derive the same OPC UA string NodeId must fail startup.
+#[tokio::test]
+async fn duplicate_opcua_node_ids_are_rejected() {
+    let defs = vec![
+        TagDefinition::new("ns=2;s=dup", "DupA", "D100", TagDataType::UInt16, "PLC1"),
+        TagDefinition::new("ns=3;s=dup", "DupB", "D101", TagDataType::UInt16, "PLC1"),
+    ];
+    let registry = Arc::new(TagRegistry::from_definitions(&defs).expect("registry"));
+    let server = Server::new(Arc::new(base_config()), registry, ok_write_handler());
+    let err = server
+        .start()
+        .err()
+        .expect("duplicate NodeIds must be rejected");
+    assert!(
+        matches!(&err, ServerError::Config(msg) if msg.contains("Duplicate OPC UA NodeId")),
+        "unexpected start error: {err}"
+    );
+}
+
 /// Startup must fail synchronously when the configured listener cannot bind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bind_failure_is_reported_by_start() {

@@ -1,5 +1,6 @@
 //! Native open62541-backed OPC UA server implementation.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -307,6 +308,14 @@ impl DataSource for TagDataSource {
     }
 }
 
+/// Extract the string NodeId portion from a tag id such as `ns=2;s=name`.
+fn node_id_string(id: &str) -> &str {
+    match id.split_once(";s=") {
+        Some((_, string_id)) => string_id,
+        None => id,
+    }
+}
+
 /// Start a native open62541-backed server.
 pub fn start_native_server(
     cfg: OpcUaConfig,
@@ -327,6 +336,21 @@ pub fn start_native_server(
             "username_password_enabled is true but no login callback was provided; refusing to start"
                 .into(),
         ));
+    }
+
+    let mut seen_node_ids: HashMap<String, String> = HashMap::new();
+    for def in registry.all_definitions_sorted() {
+        let string_id = node_id_string(def.id_str());
+        if let Some(previous) =
+            seen_node_ids.insert(string_id.to_string(), def.id_str().to_string())
+        {
+            return Err(ServerError::Config(format!(
+                "Duplicate OPC UA NodeId '{}' derived from tags '{}' and '{}'",
+                string_id,
+                previous,
+                def.id_str()
+            )));
+        }
     }
 
     // Determine the endpoint URL before constructing the builder. Validation rejects
@@ -453,7 +477,6 @@ pub fn start_native_server(
         })
         .map_err(|e| ServerError::Backend(format!("Failed creating PLCs folder: {}", e)))?;
 
-    use std::collections::HashMap;
     let mut plc_nodes: HashMap<String, ua::NodeId> = HashMap::new();
     let mut tag_node_map: HashMap<String, ua::NodeId> = HashMap::new();
 
@@ -516,7 +539,7 @@ pub fn start_native_server(
             write_timeout,
         );
 
-        let string_node_id = id_str.split(";s=").nth(1).unwrap_or(&id_str);
+        let string_node_id = node_id_string(&id_str);
         let requested_id = ua::NodeId::string(ns_index, string_node_id);
         info!(
             "Creating variable node: tag_id={}, string_id={}, ns_index={}, parent={:?}",
@@ -623,6 +646,13 @@ mod tests {
             .local_addr()
             .expect("local addr")
             .port()
+    }
+
+    #[test]
+    fn node_id_string_strips_namespace_prefix() {
+        assert_eq!(node_id_string("ns=2;s=holding_u16"), "holding_u16");
+        assert_eq!(node_id_string("ns=2;s=a;s=b"), "a;s=b");
+        assert_eq!(node_id_string("plain"), "plain");
     }
 
     async fn tag_node_id(
