@@ -167,23 +167,22 @@ impl RuntimeDriver {
                                             break 'poll;
                                         }
                                     };
-                                    match health_result {
-                                        Ok(Some(h)) => {
-                                            let mut map = serde_json::Map::new();
-                                            map.insert("plc".to_string(), JsonValue::String(name.clone()));
-                                            map.insert("status".to_string(), JsonValue::String("ok".to_string()));
-                                            // Normalize detail to an object with { message, data }
-                                            let mut detail = serde_json::Map::new();
-                                            detail.insert("message".to_string(), JsonValue::String("ok".to_string()));
-                                            detail.insert("data".to_string(), h);
-                                            map.insert("detail".to_string(), JsonValue::Object(detail));
-                                            let _ = tx.try_send(JsonValue::Object(map));
-                                        }
-                                        Ok(None) => { /* nothing to emit */ }
+                                    let data = match health_result {
+                                        Ok(Some(h)) => h,
+                                        Ok(None) => JsonValue::Null,
                                         Err(e) => {
                                             warn!(driver=%name, error = ?e, "health() failed after successful cycle");
+                                            JsonValue::Null
                                         }
-                                    }
+                                    };
+                                    let mut map = serde_json::Map::new();
+                                    map.insert("plc".to_string(), JsonValue::String(name.clone()));
+                                    map.insert("status".to_string(), JsonValue::String("ok".to_string()));
+                                    let mut detail = serde_json::Map::new();
+                                    detail.insert("message".to_string(), JsonValue::String("ok".to_string()));
+                                    detail.insert("data".to_string(), data);
+                                    map.insert("detail".to_string(), JsonValue::Object(detail));
+                                    let _ = tx.try_send(JsonValue::Object(map));
                                 }
                             }
                             Err(e) => {

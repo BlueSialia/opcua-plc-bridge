@@ -12,7 +12,7 @@
 
 #![warn(missing_docs)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,7 +23,7 @@ use clap::Parser;
 use tokio::net::lookup_host;
 use tokio::signal;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use core_model::{TagDefinition, TagRegistry};
@@ -35,7 +35,6 @@ use opcua_server::{
     CertificateConfig, OpcUaConfig, SecurityMode, SecurityPolicy, Server, ServerHandle,
 };
 
-use dashmap::DashMap;
 use serde_json::Value as JsonValue;
 
 mod cli;
@@ -194,6 +193,43 @@ fn build_opcua_config(
     }
 }
 
+/// Log PLC health transitions while deduplicating repeated states.
+fn record_health_event(
+    event: &JsonValue,
+    known_plcs: &HashSet<String>,
+    states: &mut HashMap<String, bool>,
+) {
+    let Some(plc) = event.get("plc").and_then(JsonValue::as_str) else {
+        return;
+    };
+    if !known_plcs.contains(plc) {
+        return;
+    }
+    let status = event
+        .get("status")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("unknown");
+    let message = event
+        .pointer("/detail/message")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(status);
+    let healthy = status == "ok";
+    let previous = states.insert(plc.to_string(), healthy);
+    if previous == Some(healthy) {
+        debug!(plc = %plc, status, "PLC health unchanged");
+        return;
+    }
+    match (previous, healthy) {
+        (None, true) => info!(plc = %plc, status, message, "PLC is healthy"),
+        (None, false) => warn!(plc = %plc, status, message, "PLC is unhealthy"),
+        (Some(false), true) => {
+            info!(plc = %plc, status, message, "PLC recovered and is healthy")
+        }
+        (Some(true), false) => warn!(plc = %plc, status, message, "PLC became unhealthy"),
+        _ => {}
+    }
+}
+
 async fn wait_for_shutdown_signal() -> Result<()> {
     #[cfg(unix)]
     {
@@ -254,27 +290,18 @@ async fn main() -> Result<()> {
     let mut write_handler = RuntimeWriteHandler::new(registry.clone(), write_confirm_timeout)
         .with_driver_send_timeout(drv_write_send_timeout);
 
-    let health_dash: Arc<DashMap<String, JsonValue>> = Arc::new(DashMap::new());
     let (health_tx, mut health_rx) = mpsc::channel::<JsonValue>(health_capacity);
 
     let known_plcs: Arc<HashSet<String>> =
         Arc::new(cfg.plcs.iter().map(|p| p.name.clone()).collect());
     let _health_task = {
-        let hm_dash = health_dash.clone();
         let known_plcs = known_plcs.clone();
         tokio::spawn(async move {
+            let mut states: HashMap<String, bool> = HashMap::new();
             while let Some(evt) = health_rx.recv().await {
-                if let Some(plc) = evt.get("plc").and_then(|v| v.as_str())
-                    && known_plcs.contains(plc)
-                {
-                    hm_dash.insert(plc.to_string(), evt);
-                }
+                record_health_event(&evt, &known_plcs, &mut states);
                 while let Ok(evt) = health_rx.try_recv() {
-                    if let Some(plc) = evt.get("plc").and_then(|v| v.as_str())
-                        && known_plcs.contains(plc)
-                    {
-                        hm_dash.insert(plc.to_string(), evt);
-                    }
+                    record_health_event(&evt, &known_plcs, &mut states);
                 }
             }
         })

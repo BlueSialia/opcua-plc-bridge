@@ -165,6 +165,7 @@ Or run the built binary directly:
 - Both write modes acknowledge the OPC UA client only after admission to a bounded queue. `ConfirmedAck` additionally waits for PLC confirmation asynchronously for diagnostics; it does not block other OPC UA reads, writes, subscriptions, or sessions. A full queue rejects the write immediately.
 - `write_queue_capacity` bounds the OPC UA admission queue (default 64). `write_confirm_timeout_ms` is the single end-to-end write deadline (default 5000 ms), while `driver_write_send_timeout_ms` caps only the driver-enqueue phase (default 2000 ms). Expired or abandoned requests are discarded before PLC transmission.
 - `io_timeout_ms` bounds individual Modbus and FINS/TCP operations (default 2000 ms). A timeout after transmission has an indeterminate outcome: the PLC may have applied the write, so it is not automatically retried.
+- Driver health transitions are logged as PLCs become healthy or unhealthy; repeated events for the same state are deduplicated.
 - Ctrl+C and Unix SIGTERM initiate graceful shutdown.
 
 ## Running the Tests

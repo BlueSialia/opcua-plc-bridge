@@ -39,9 +39,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 thiserror = "2.0"
 anyhow = "1.0"
 
-# Utilities added for runtime improvements
 rand = "0.10"
-dashmap = "6"
 
 # CLI & daemonization
 clap = { version = "4", features = ["derive"] }
