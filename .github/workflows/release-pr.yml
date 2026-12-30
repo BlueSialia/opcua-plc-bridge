@@ -1,7 +1,9 @@
 name: Release PR
 
 on:
-  push:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
     branches: ["main"]
 
 permissions:
@@ -16,11 +18,13 @@ concurrency:
 jobs:
   release-pr:
     name: Create release PR
+    if: github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          ref: main
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: taiki-e/install-action@v2
         with:
