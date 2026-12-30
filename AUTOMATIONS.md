@@ -78,7 +78,7 @@ The release workflows use Conventional Commits and a release pull request to sep
 The workflow:
 
 1. Resolves the package to release. The `PACKAGE` environment variable selects it explicitly and is set to `runtime`, because the repository is a virtual Cargo workspace without a root package.
-2. Computes the next version with `git cliff --bumped-version`, which follows Conventional Commits and includes `BREAKING CHANGE` footers.
+2. Computes the next version with `git cliff --bumped-version`, which follows Conventional Commits and includes `BREAKING CHANGE` footers. While the current version is `0.x`, major bumps are converted to minor bumps so breaking changes do not jump straight to `1.0.0`.
 3. Skips the release when the computed version is not newer than the current version. `chore`, `docs`, `ci`, `test`, `style`, and `build` commits do not trigger a release.
 4. Bumps every workspace crate with `cargo set-version --workspace` so the workspace stays in lockstep.
 5. Regenerates `CHANGELOG.md` with `git-cliff` using `cliff.toml`.

@@ -70,6 +70,15 @@ jobs:
           fi
           next="${next#v}"
 
+          # While the project is on 0.x, treat breaking changes as minor bumps
+          # instead of jumping to 1.0.0.
+          if [[ "$current" =~ ^0\.([0-9]+)\. ]]; then
+            current_minor="${BASH_REMATCH[1]}"
+            if [[ "$next" =~ ^[1-9][0-9]*\. ]]; then
+              next="0.$((10#$current_minor + 1)).0"
+            fi
+          fi
+
           if [ "$next" = "$current" ] || [ "$(printf '%s\n%s\n' "$current" "$next" | sort -V | tail -n1)" != "$next" ]; then
             echo "No release is needed."
             echo "release=false" >> "$GITHUB_OUTPUT"
