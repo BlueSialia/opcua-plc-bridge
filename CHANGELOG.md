@@ -5,9 +5,86 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-30
+
+### Added
+
+- **runtime:** Expose bit offsets for boolean tag mappings
+
+- **driver-modbus:** Write coils and preserve bits in boolean holding registers
+
+
+### Changed
+
+- **build:** Pin container Rust toolchain and use locked builds
+
+- **driver-modbus:** Preserve structured Modbus exception codes
+
+- **drivers:** Remove unused keepalive and scheduling configuration [**BREAKING**]
+
+- **opcua-server:** Remove unsupported application and session settings [**BREAKING**]
+
+- **core-model:** Remove unreachable tag staleness configuration [**BREAKING**]
+
+- Replace chrono with time
+
+- **deps:** Update tokio to 1.54.1
+
+
+### Documentation
+
+- Document fail-closed security and bounded write behavior
+
+
+### Fixed
+
+- **ci:** Cap pre-1.0 breaking bumps to minor
+
+- **e2e:** Repair chaos test configuration
+
+- **opcua-server:** Stop the runner when ServerHandle is dropped or waited
+
+- **opcua-server:** Reject duplicate derived NodeId strings
+
+- **opcua-server:** Fail startup when the listener cannot be bound
+
+- **runtime:** Log PLC health transitions instead of storing unread events
+
+- **runtime:** Reject ambiguous Modbus address ranges
+
+- **driver-fins:** Drop connection on malformed write responses
+
+- **driver-fins:** Isolate end-code failures in coalesced groups with bounded retries
+
+- **driver-fins:** Keep per-tag read errors and end codes local
+
+- **drivers:** Zero-pad short String and ByteString writes
+
+- **driver-modbus:** Isolate configuration exceptions with bounded splitting
+
+- **driver-modbus:** Read coils with bit offsets and preserve mapping boundaries
+
+- **opcua-server:** Bound write admission and decouple confirmation [**BREAKING**]
+
+- **drivers:** Expire abandoned writes before PLC I/O [**BREAKING**]
+
+- **driver-fins:** Bound FINS/TCP I/O and reconnect attempts [**BREAKING**]
+
+- **driver-fins:** Implement conformant FINS/TCP framing
+
+- **runtime:** Cancel polling and bound shutdown waits
+
+- Report unavailable tag values as non-Good
+
+- **runtime:** Reject writes outside configured PLC mappings [**BREAKING**]
+
+- **opcua-server:** Fail closed on unsupported security settings [**BREAKING**]
+
 ## [0.2.3] - 2026-10-21
 
 ### Changed
+
+- Release 0.2.3
 
 - **deps:** Update chacha20 to 0.10.2
 
